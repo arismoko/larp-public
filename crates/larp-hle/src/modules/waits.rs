@@ -34,9 +34,137 @@ extern "system" fn sleep_from(ms: u32, caller: usize) {
         .and_then(|base| caller.checked_sub(base))
         .unwrap_or(0);
     // SAFETY: plain wait.
-    larp_gpu::framewaits::title_sleep(place, ms, || unsafe {
-        windows_sys::Win32::System::Threading::Sleep(ms)
+    larp_gpu::framewaits::title_sleep(place, ms, || {
+        let short_us = short_sleep_us();
+        if ms == 1 && short_us != 0 && !is_audio_pacer_caller(place) && high_res_sleep(short_us) {
+            return;
+        }
+        unsafe { windows_sys::Win32::System::Threading::Sleep(ms) };
     });
+}
+
+/// Minimum and maximum high-resolution short sleep duration (`LARP_SHORT_SLEEP_US`).
+const MIN_SHORT_SLEEP_US: u32 = 50;
+const MAX_SHORT_SLEEP_US: u32 = 1000;
+
+/// Known audio-pacer `Sleep` caller RVAs; never accelerated so audio pacing stays exact.
+const AUDIO_PACER_CALLERS: [usize; 2] = [0x1E9_51BB, 0x43A_E2AD];
+
+/// Parse opt-in `LARP_SHORT_SLEEP_US=<us>`, returning `0` when disabled or malformed.
+fn parse_short_sleep_us(raw: Option<&str>) -> u32 {
+    let Some(s) = raw.map(str::trim) else {
+        return 0;
+    };
+    if s.is_empty() || s.eq_ignore_ascii_case("off") || s == "0" {
+        return 0;
+    }
+    match s.parse::<u32>() {
+        Ok(0) => 0,
+        Ok(v) => v.clamp(MIN_SHORT_SLEEP_US, MAX_SHORT_SLEEP_US),
+        Err(_) => 0,
+    }
+}
+
+/// High-resolution `Sleep(1)` replacement duration in microseconds (`0` = disabled).
+fn short_sleep_us() -> u32 {
+    static US: OnceLock<u32> = OnceLock::new();
+    *US.get_or_init(|| {
+        let raw = std::env::var("LARP_SHORT_SLEEP_US").ok();
+        let us = parse_short_sleep_us(raw.as_deref());
+        if us != 0 {
+            tracing::info!(
+                short_sleep_us = us,
+                "opt-in high-resolution short Sleep(1) enabled for non-audio-pacer threads (LARP_SHORT_SLEEP_US)"
+            );
+        } else if let Some(v) = raw.as_deref().map(str::trim)
+            && !v.is_empty()
+            && !v.eq_ignore_ascii_case("off")
+            && v != "0"
+        {
+            tracing::warn!(
+                value = v,
+                "invalid LARP_SHORT_SLEEP_US; short sleep replacement remains disabled"
+            );
+        }
+        us
+    })
+}
+
+fn is_audio_pacer_caller(place: usize) -> bool {
+    AUDIO_PACER_CALLERS.contains(&place)
+}
+
+struct HighResTimer(HANDLE);
+
+impl HighResTimer {
+    fn new() -> Option<Self> {
+        const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
+        const TIMER_MODIFY_AND_SYNC: u32 = 0x0010_0002;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateWaitableTimerExW(
+                timer_attributes: *const std::ffi::c_void,
+                timer_name: *const u16,
+                flags: u32,
+                desired_access: u32,
+            ) -> HANDLE;
+        }
+        // SAFETY: anonymous high-resolution waitable timer owned by this thread-local.
+        let handle = unsafe {
+            CreateWaitableTimerExW(
+                std::ptr::null(),
+                std::ptr::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_MODIFY_AND_SYNC,
+            )
+        };
+        if handle.is_null() { None } else { Some(Self(handle)) }
+    }
+
+    fn wait_us(&self, us: u32) -> bool {
+        const INFINITE: u32 = 0xFFFF_FFFF;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn SetWaitableTimer(
+                timer: HANDLE,
+                due_time: *const i64,
+                period: i32,
+                completion_routine: *const std::ffi::c_void,
+                arg_to_completion_routine: *const std::ffi::c_void,
+                resume: i32,
+            ) -> i32;
+        }
+        let due_100ns = -(i64::from(us) * 10);
+        // SAFETY: valid waitable timer handle; relative due time in 100 ns units.
+        let armed = unsafe {
+            SetWaitableTimer(self.0, &due_100ns, 0, std::ptr::null(), std::ptr::null(), 0) != 0
+        };
+        if !armed {
+            return false;
+        }
+        // SAFETY: valid waitable timer handle armed above.
+        unsafe { host_wait_for_single_object(self.0, INFINITE) };
+        true
+    }
+}
+
+impl Drop for HighResTimer {
+    fn drop(&mut self) {
+        // SAFETY: owned handle created by `CreateWaitableTimerExW`.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+    }
+}
+
+thread_local! {
+    static HIGH_RES_TIMER: std::cell::OnceCell<Option<HighResTimer>> = const { std::cell::OnceCell::new() };
+}
+
+fn high_res_sleep(us: u32) -> bool {
+    HIGH_RES_TIMER.with(|cell| {
+        cell.get_or_init(HighResTimer::new)
+            .as_ref()
+            .is_some_and(|timer| timer.wait_us(us))
+    })
 }
 
 /// Maximum spin window accepted from the environment. Longer windows
@@ -355,5 +483,27 @@ mod tests {
 
         // SAFETY: close the handle created above after the signaler has joined.
         assert_ne!(unsafe { CloseHandle(event) }, 0);
+    }
+
+    #[test]
+    fn short_sleep_us_parses_and_clamps_expected_values() {
+        assert_eq!(parse_short_sleep_us(None), 0);
+        assert_eq!(parse_short_sleep_us(Some("")), 0);
+        assert_eq!(parse_short_sleep_us(Some("off")), 0);
+        assert_eq!(parse_short_sleep_us(Some("0")), 0);
+        assert_eq!(parse_short_sleep_us(Some("bogus")), 0);
+        assert_eq!(parse_short_sleep_us(Some("10")), MIN_SHORT_SLEEP_US);
+        assert_eq!(parse_short_sleep_us(Some("250")), 250);
+        assert_eq!(parse_short_sleep_us(Some(" 500 ")), 500);
+        assert_eq!(parse_short_sleep_us(Some("5000")), MAX_SHORT_SLEEP_US);
+    }
+
+    #[test]
+    fn audio_pacer_callers_are_excluded_from_short_sleep() {
+        assert!(is_audio_pacer_caller(0x1E9_51BB));
+        assert!(is_audio_pacer_caller(0x43A_E2AD));
+        assert!(!is_audio_pacer_caller(0x3A1_58BF));
+        assert!(!is_audio_pacer_caller(0x23C_F729));
+        assert!(!is_audio_pacer_caller(0));
     }
 }

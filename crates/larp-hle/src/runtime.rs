@@ -219,4 +219,55 @@ pub fn use_console_timers() {
         );
         timeBeginPeriod(1);
     }
+    request_500us_timer();
+}
+
+/// Opt-in 0.5 ms Windows timer resolution (`LARP_TIMER_RES_500US=1`): calls
+/// `ntdll!NtSetTimerResolution(5000, TRUE, &actual)` so short `Sleep(1)`/`Sleep(2)`
+/// polls in the title oversleep less than under `timeBeginPeriod(1)` (~1.56 ms).
+/// Default off; safe fallback if `NtSetTimerResolution` is unavailable.
+#[cfg(windows)]
+fn request_500us_timer() {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    if !timer_res_500us_asked(std::env::var("LARP_TIMER_RES_500US").ok().as_deref()) {
+        return;
+    }
+    // SAFETY: `ntdll.dll` is mapped in every Windows process; signature matches
+    // `NTSTATUS NtSetTimerResolution(ULONG, BOOLEAN, PULONG)`.
+    let ntdll = unsafe { GetModuleHandleA(c"ntdll.dll".as_ptr().cast()) };
+    let Some(proc) = (!ntdll.is_null())
+        .then(|| unsafe { GetProcAddress(ntdll, c"NtSetTimerResolution".as_ptr().cast()) })
+        .flatten()
+    else {
+        tracing::warn!("LARP_TIMER_RES_500US=1: NtSetTimerResolution not found in ntdll.dll");
+        return;
+    };
+    let set_res: unsafe extern "system" fn(u32, u8, *mut u32) -> i32 =
+        unsafe { std::mem::transmute(proc) };
+    let mut actual: u32 = 0;
+    let status = unsafe { set_res(5000, 1, &mut actual) };
+    tracing::info!(
+        status = format_args!("{status:#x}"),
+        actual_100ns = actual,
+        "requested 0.5 ms Windows timer resolution (LARP_TIMER_RES_500US=1)"
+    );
+}
+
+/// `LARP_TIMER_RES_500US` as given: enabled only for `1`, `on`, or `true`.
+#[cfg(any(windows, test))]
+fn timer_res_500us_asked(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+}
+
+#[cfg(test)]
+mod timer_tests {
+    #[test]
+    fn timer_res_500us_is_opt_in() {
+        assert!(super::timer_res_500us_asked(Some("1")));
+        assert!(super::timer_res_500us_asked(Some("on")));
+        assert!(super::timer_res_500us_asked(Some(" TRUE ")));
+        for off in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("500")] {
+            assert!(!super::timer_res_500us_asked(off), "{off:?}");
+        }
+    }
 }
