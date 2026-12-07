@@ -1,0 +1,22 @@
+[
+  {
+    "name": "baseline",
+    "note": "default environment",
+    "card_times": true,
+    "env": {}
+  },
+  {
+    "name": "no-card-times",
+    "note": "LARP_CARD_TIMES=0 (gameplay overhead check)",
+    "card_times": false,
+    "env": {}
+  },
+  {
+    "name": "custom-flag-example",
+    "note": "example opt-in flag comparison",
+    "card_times": true,
+    "env": {
+      "LARP_NO_TEARING": "0"
+    }
+  }
+]
