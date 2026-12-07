@@ -429,7 +429,7 @@ function Parse-LogSlice([string[]]$SliceLines, [int]$RunIdx, [double]$HoldEndSec
       $nw = ($passes | Where-Object { $_.Name -eq 'between lists: a submission sent and not begun, no wait put on the queue' } | Select-Object -First 1)
       $cb = ($passes | Where-Object { $_.Name -eq 'between lists: a list the queue had and not begun, after layer: copies back behind the lists' } | Select-Object -First 1)
       if ($nw -or $cb) {
-        $fgMs = (if ($nw) { $nw.Ms } else { 0.0 }) + (if ($cb) { $cb.Ms } else { 0.0 })
+        $fgMs = $(if ($nw) { $nw.Ms } else { 0.0 }) + $(if ($cb) { $cb.Ms } else { 0.0 })
       }
     }
     $bl = $passes | Where-Object { $_.Name -eq 'between lists' } | Select-Object -First 1
@@ -682,7 +682,7 @@ function Invoke-SingleRun([int]$RunIdx, [switch]$IsWarmRetry) {
     $slicePath = Join-Path $resolvedOutDir "$Label-$ts-r$RunIdx.slice.log"
     $slice | Set-Content -LiteralPath $slicePath -Encoding UTF8
 
-    $parsed = Parse-LogSlice -SliceLines $slice -RunIdx $RunIdx -HoldEndSec ([double](if ($null -ne $holdEndSec) { $holdEndSec } else { 0.0 })) -RawPath $slicePath
+    $parsed = Parse-LogSlice -SliceLines $slice -RunIdx $RunIdx -HoldEndSec ([double]$(if ($null -ne $holdEndSec) { $holdEndSec } else { 0.0 })) -RawPath $slicePath
     if ($shotInfo) {
       $parsed | Add-Member -NotePropertyName Screenshot -NotePropertyValue $shotInfo
     }
