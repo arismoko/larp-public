@@ -5,18 +5,19 @@
 .DESCRIPTION
   Launches larp.exe directly with isolated per-run environment variables (never
   mutating system or shell settings), optionally swaps in a deterministic save
-  with crash-safe backup/restore, automates menu entry and optional camera pan
-  via LARP_INPUT_SCRIPT, detects in-world gameplay, settles, measures a fixed
-  window, and exports JSON, CSV, and Markdown summaries (FPS, 1% low, CPU prep,
-  LARP_CARD_TIMES GPU queue & top-10 pass timings, optional screenshot check).
+  with backup/restore (plus standalone -RestoreSave recovery), automates menu
+  entry and optional camera pan via LARP_INPUT_SCRIPT, detects in-world
+  gameplay, settles, measures a fixed window, and exports JSON, CSV, and
+  Markdown summaries (FPS, frame-weighted mean window percentiles / approximate
+  1% low, CPU prep, LARP_CARD_TIMES GPU queue & top-10 pass timings, optional
+  screenshot check).
 
   Works on any Windows 10/11 PC (AMD, NVIDIA, or Intel) with PowerShell 5.1+
   or PowerShell 7+. Requires no external capture tools.
 #>
 [CmdletBinding()]
 param(
-  [Parameter(Mandatory = $true)]
-  [string]$LarpExe,
+  [string]$LarpExe = '',
 
   [string]$GameExe = '',
   [string]$GameDir = '',
@@ -62,6 +63,7 @@ param(
   [string]$GameSavesDir = '',
   [string]$SaveBackupRoot = '',
   [switch]$SkipSaveBackupRestore,
+  [switch]$RestoreSave,
 
   [switch]$CaptureScreenshot,
   [switch]$ForceClose,
@@ -97,29 +99,26 @@ function Copy-DirClean([string]$Src, [string]$Dst) {
   Copy-Item -LiteralPath $Src -Destination $Dst -Recurse -Force
 }
 
-function Stop-LarpProcess([int]$TargetPid = 0) {
+function Stop-LarpProcess {
+  param(
+    [Parameter(Mandatory = $true)]
+    [ValidateRange(1, [int]::MaxValue)]
+    [int]$TargetPid
+  )
   $prev = $ErrorActionPreference
   $ErrorActionPreference = 'SilentlyContinue'
   try {
-    $procs = if ($TargetPid -gt 0) {
-      @(Get-Process -Id $TargetPid)
-    } else {
-      @(Get-Process -Name larp)
-    }
+    $procs = @(Get-Process -Id $TargetPid)
     if ($procs.Count -gt 0) {
       $procs | ForEach-Object { $null = $_.CloseMainWindow() }
       for ($i = 0; $i -lt 10; $i++) {
-        $alive = if ($TargetPid -gt 0) { @(Get-Process -Id $TargetPid) } else { @(Get-Process -Name larp) }
+        $alive = @(Get-Process -Id $TargetPid)
         if ($alive.Count -eq 0) { break }
         Start-Sleep -Seconds 1
       }
-      if ($TargetPid -gt 0) {
-        Get-Process -Id $TargetPid | Stop-Process -Force
-      } else {
-        Get-Process -Name larp | Stop-Process -Force
-      }
+      Get-Process -Id $TargetPid | Stop-Process -Force
       for ($i = 0; $i -lt 5; $i++) {
-        $alive = if ($TargetPid -gt 0) { @(Get-Process -Id $TargetPid) } else { @(Get-Process -Name larp) }
+        $alive = @(Get-Process -Id $TargetPid)
         if ($alive.Count -eq 0) { break }
         Start-Sleep -Seconds 1
       }
@@ -134,7 +133,9 @@ function Assert-NoLarpRunning([switch]$AllowClose) {
   if ($existing.Count -gt 0) {
     if ($AllowClose) {
       Write-Log "Existing larp.exe detected (PID $($existing.Id -join ', ')); closing (-ForceClose)..."
-      Stop-LarpProcess
+      foreach ($p in $existing) {
+        Stop-LarpProcess -TargetPid $p.Id
+      }
     } else {
       throw "Refusing to launch: larp.exe is already running (PID $($existing.Id -join ', ')). Close it first or pass -ForceClose."
     }
@@ -280,6 +281,7 @@ function Resolve-TargetExe {
 
 function Build-RunEnv([string]$GeneratedInputPath) {
   $envMap = [ordered]@{}
+  if ($DataDir) { $envMap['LARP_DATA_DIR'] = $DataDir }
   $envMap['LARP_INPUT_SCRIPT'] = $GeneratedInputPath
   $envMap['LARP_CARD_TIMES']   = if ($CardTimes) { '1' } else { '0' }
   if ($PerfOverlay) { $envMap['LARP_PERF_OVERLAY'] = '1' }
@@ -306,15 +308,12 @@ function Build-RunEnv([string]$GeneratedInputPath) {
 function Build-LarpArgs([string]$ResolvedGameExe) {
   $args = New-Object System.Collections.Generic.List[string]
   $args.Add('run')
+  $args.Add($ResolvedGameExe)
+  $args.Add('--execute')
   if ($Profile) {
-    $args.Add('--profile')
+    $args.Add('--console')
     $args.Add($Profile)
   }
-  if ($DataDir) {
-    $args.Add('--data')
-    $args.Add($DataDir)
-  }
-  $args.Add($ResolvedGameExe)
   foreach ($a in $ExtraArgs) {
     $args.Add($a)
   }
@@ -449,32 +448,58 @@ function Parse-LogSlice([string[]]$SliceLines, [int]$RunIdx, [double]$HoldEndSec
   }
 
   return [pscustomobject]@{
-    Run            = $RunIdx
-    Windows        = $fpsSamples.Count
-    Frames         = $totalFrames
-    AvgFps         = [math]::Round($avgFps, 2)
-    AvgMs          = [math]::Round($avgMs, 2)
-    PrepMs         = [math]::Round($avgPrep, 2)
-    OnePctLow      = if ($null -ne $onePctLow) { [math]::Round($onePctLow, 2) } else { $null }
-    P50Ms          = if ($null -ne $p50Ms) { [math]::Round($p50Ms, 2) } else { $null }
-    P95Ms          = if ($null -ne $p95Ms) { [math]::Round($p95Ms, 2) } else { $null }
-    P99Ms          = if ($null -ne $p99Ms) { [math]::Round($p99Ms, 2) } else { $null }
-    WorstP99Ms     = if ($null -ne $worstP99) { [math]::Round($worstP99, 2) } else { $null }
-    GfxMs          = if ($null -ne $gfxMs) { [math]::Round($gfxMs, 2) } else { $null }
-    CmpMs          = if ($null -ne $cmpMs) { [math]::Round($cmpMs, 2) } else { $null }
-    FgMs           = if ($null -ne $fgMs) { [math]::Round($fgMs, 2) } else { $null }
-    FgMarked       = $fgMarked
-    BetweenListsMs = $betweenListsMs
-    Draws          = [math]::Round($avgDraws, 1)
-    HoldEndSec     = $HoldEndSec
-    TopPasses      = $topPasses
-    BenchSpeedKmh  = if ($benchSpeeds.Count -gt 0) { [math]::Round(($benchSpeeds | Measure-Object -Average).Average, 1) } else { $null }
-    BenchDistM     = if ($null -ne $benchMaxDist) { [math]::Round($benchMaxDist, 1) } else { $null }
-    RawSlice       = $RawPath
+    Run              = $RunIdx
+    Windows          = $fpsSamples.Count
+    Frames           = $totalFrames
+    AvgFps           = [math]::Round($avgFps, 2)
+    AvgMs            = [math]::Round($avgMs, 2)
+    PrepMs           = [math]::Round($avgPrep, 2)
+    ApproxOnePctLow  = if ($null -ne $onePctLow) { [math]::Round($onePctLow, 2) } else { $null }
+    MeanWindowP50Ms  = if ($null -ne $p50Ms) { [math]::Round($p50Ms, 2) } else { $null }
+    MeanWindowP95Ms  = if ($null -ne $p95Ms) { [math]::Round($p95Ms, 2) } else { $null }
+    MeanWindowP99Ms  = if ($null -ne $p99Ms) { [math]::Round($p99Ms, 2) } else { $null }
+    WorstWindowP99Ms = if ($null -ne $worstP99) { [math]::Round($worstP99, 2) } else { $null }
+    GfxMs            = if ($null -ne $gfxMs) { [math]::Round($gfxMs, 2) } else { $null }
+    CmpMs            = if ($null -ne $cmpMs) { [math]::Round($cmpMs, 2) } else { $null }
+    FgMs             = if ($null -ne $fgMs) { [math]::Round($fgMs, 2) } else { $null }
+    FgMarked         = $fgMarked
+    BetweenListsMs   = $betweenListsMs
+    Draws            = [math]::Round($avgDraws, 1)
+    HoldEndSec       = $HoldEndSec
+    TopPasses        = $topPasses
+    BenchSpeedKmh    = if ($benchSpeeds.Count -gt 0) { [math]::Round(($benchSpeeds | Measure-Object -Average).Average, 1) } else { $null }
+    BenchDistM       = if ($null -ne $benchMaxDist) { [math]::Round($benchMaxDist, 1) } else { $null }
+    RawSlice         = $RawPath
   }
 }
 
+# --- Standalone save recovery ---
+if ($RestoreSave) {
+  if (-not $GameSavesDir) {
+    throw "-RestoreSave requires -GameSavesDir."
+  }
+  $resolvedOutDir = if (Test-Path -LiteralPath $OutDir) { (Resolve-Path -LiteralPath $OutDir).Path } else { $OutDir }
+  $backupRoot = if ($SaveBackupRoot) { $SaveBackupRoot } else { Join-Path $resolvedOutDir 'save-backups' }
+  if (-not (Test-Path -LiteralPath $backupRoot)) {
+    throw "No save backup directory found at: $backupRoot"
+  }
+  $latestBackup = Get-ChildItem -LiteralPath $backupRoot -Directory -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -like 'bench-orig-*' -or $_.Name -like 'bench-ab-orig-*' } |
+    Sort-Object CreationTime -Descending |
+    Select-Object -First 1
+  if (-not $latestBackup) {
+    throw "No pending save backup (bench-orig-* / bench-ab-orig-*) found in: $backupRoot"
+  }
+  Copy-DirClean -Src $latestBackup.FullName -Dst $GameSavesDir
+  Remove-Item -LiteralPath $latestBackup.FullName -Recurse -Force -ErrorAction SilentlyContinue
+  Write-Log "Restored user saves from $($latestBackup.FullName) to $GameSavesDir"
+  return
+}
+
 # --- Main setup ---
+if (-not $LarpExe) {
+  throw "-LarpExe is required unless -RestoreSave is specified."
+}
 if (-not $DryRun) {
   if (-not (Test-Path -LiteralPath $LarpExe)) { throw "larp.exe not found: $LarpExe" }
   $resolvedLarp = (Resolve-Path -LiteralPath $LarpExe).Path
@@ -690,16 +715,18 @@ function Invoke-SingleRun([int]$RunIdx, [switch]$IsWarmRetry) {
       $parsed | Add-Member -NotePropertyName Screenshot -NotePropertyValue $shotInfo
     }
 
-    Write-Log ("Run {0}: {1:N2} fps | 1% low {2} | GPU Gfx {3} | Cmp {4} | Draws {5:N0}" -f `
+    Write-Log ("Run {0}: {1:N2} fps | approx 1% low {2} | GPU Gfx {3} | Cmp {4} | Draws {5:N0}" -f `
       $RunIdx, $parsed.AvgFps, `
-      $(if ($null -ne $parsed.OnePctLow) { "{0:N2} fps" -f $parsed.OnePctLow } else { '-' }), `
+      $(if ($null -ne $parsed.ApproxOnePctLow) { "{0:N2} fps" -f $parsed.ApproxOnePctLow } else { '-' }), `
       $(if ($null -ne $parsed.GfxMs) { "{0:N2} ms" -f $parsed.GfxMs } else { '-' }), `
       $(if ($null -ne $parsed.CmpMs) { "{0:N2} ms" -f $parsed.CmpMs } else { '-' }), `
       $parsed.Draws)
 
     return $parsed
   } finally {
-    Stop-LarpProcess -TargetPid $proc.Id
+    if ($proc.Id -gt 0) {
+      Stop-LarpProcess -TargetPid $proc.Id
+    }
     try { if ($errTask) { $null = $errTask.Wait(2000) } } catch { }
     try { if ($outTask) { $null = $outTask.Wait(2000) } } catch { }
     if ($errWriter) { $errWriter.Dispose() }
@@ -715,7 +742,6 @@ try {
     if ($r -lt $Runs) { Start-Sleep -Seconds 3 }
   }
 } finally {
-  Stop-LarpProcess
   if ($useBenchSave -and -not $SkipSaveBackupRestore -and $saveBackupDir) {
     try {
       Copy-DirClean -Src $saveBackupDir -Dst $GameSavesDir
@@ -730,24 +756,24 @@ try {
 
 # Aggregate and write JSON / CSV / Markdown outputs
 $summary = [pscustomobject]@{
-  Label          = $Label
-  Timestamp      = (Get-Date).ToUniversalTime().ToString('o')
-  Hardware       = $hw
-  Profile        = $Profile
-  Resolution     = $Resolution
-  MeasureSeconds = $MeasureSeconds
-  SettleSeconds  = $SettleSeconds
-  CardTimes      = $CardTimes
-  Runs           = $results.Count
-  AvgFps         = [math]::Round(($results | Measure-Object -Property AvgFps -Average).Average, 2)
-  AvgMs          = [math]::Round(($results | Measure-Object -Property AvgMs -Average).Average, 2)
-  PrepMs         = [math]::Round(($results | Measure-Object -Property PrepMs -Average).Average, 2)
-  OnePctLow      = if (@($results | Where-Object { $null -ne $_.OnePctLow }).Count -gt 0) { [math]::Round(($results | Where-Object { $null -ne $_.OnePctLow } | Measure-Object -Property OnePctLow -Average).Average, 2) } else { $null }
-  GfxMs          = if (@($results | Where-Object { $null -ne $_.GfxMs }).Count -gt 0) { [math]::Round(($results | Where-Object { $null -ne $_.GfxMs } | Measure-Object -Property GfxMs -Average).Average, 2) } else { $null }
-  CmpMs          = if (@($results | Where-Object { $null -ne $_.CmpMs }).Count -gt 0) { [math]::Round(($results | Where-Object { $null -ne $_.CmpMs } | Measure-Object -Property CmpMs -Average).Average, 2) } else { $null }
-  FgMs           = if (@($results | Where-Object { $null -ne $_.FgMs }).Count -gt 0) { [math]::Round(($results | Where-Object { $null -ne $_.FgMs } | Measure-Object -Property FgMs -Average).Average, 2) } else { $null }
-  Draws          = [math]::Round(($results | Measure-Object -Property Draws -Average).Average, 1)
-  Items          = $results
+  Label           = $Label
+  Timestamp       = (Get-Date).ToUniversalTime().ToString('o')
+  Hardware        = $hw
+  Profile         = $Profile
+  Resolution      = $Resolution
+  MeasureSeconds  = $MeasureSeconds
+  SettleSeconds   = $SettleSeconds
+  CardTimes       = $CardTimes
+  Runs            = $results.Count
+  AvgFps          = [math]::Round(($results | Measure-Object -Property AvgFps -Average).Average, 2)
+  AvgMs           = [math]::Round(($results | Measure-Object -Property AvgMs -Average).Average, 2)
+  PrepMs          = [math]::Round(($results | Measure-Object -Property PrepMs -Average).Average, 2)
+  ApproxOnePctLow = if (@($results | Where-Object { $null -ne $_.ApproxOnePctLow }).Count -gt 0) { [math]::Round(($results | Where-Object { $null -ne $_.ApproxOnePctLow } | Measure-Object -Property ApproxOnePctLow -Average).Average, 2) } else { $null }
+  GfxMs           = if (@($results | Where-Object { $null -ne $_.GfxMs }).Count -gt 0) { [math]::Round(($results | Where-Object { $null -ne $_.GfxMs } | Measure-Object -Property GfxMs -Average).Average, 2) } else { $null }
+  CmpMs           = if (@($results | Where-Object { $null -ne $_.CmpMs }).Count -gt 0) { [math]::Round(($results | Where-Object { $null -ne $_.CmpMs } | Measure-Object -Property CmpMs -Average).Average, 2) } else { $null }
+  FgMs            = if (@($results | Where-Object { $null -ne $_.FgMs }).Count -gt 0) { [math]::Round(($results | Where-Object { $null -ne $_.FgMs } | Measure-Object -Property FgMs -Average).Average, 2) } else { $null }
+  Draws           = [math]::Round(($results | Measure-Object -Property Draws -Average).Average, 1)
+  Items           = $results
 }
 
 $jsonPath = if ($SummaryOut) { $SummaryOut } else { Join-Path $resolvedOutDir "$Label.summary.json" }
@@ -755,22 +781,23 @@ $csvPath  = Join-Path $resolvedOutDir "$Label.summary.csv"
 $mdPath   = Join-Path $resolvedOutDir "$Label.summary.md"
 
 $summary | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $jsonPath -Encoding UTF8
-$results | Select-Object Run, Windows, Frames, AvgFps, AvgMs, PrepMs, OnePctLow, P50Ms, P95Ms, P99Ms, WorstP99Ms, GfxMs, CmpMs, FgMs, BetweenListsMs, Draws, HoldEndSec |
+$results | Select-Object Run, Windows, Frames, AvgFps, AvgMs, PrepMs, ApproxOnePctLow, MeanWindowP50Ms, MeanWindowP95Ms, MeanWindowP99Ms, WorstWindowP99Ms, GfxMs, CmpMs, FgMs, BetweenListsMs, Draws, HoldEndSec |
   Export-Csv -LiteralPath $csvPath -NoTypeInformation -Encoding UTF8
 
 $mdLines = @(
   "# Benchmark Summary: $Label",
   "",
   "- **Hardware:** $($hw.Gpu) (driver $($hw.Driver)) | $($hw.Cpu) | $($hw.RamGb) GB RAM | $($hw.Os)",
-  "- **Settings:** profile=$Profile, settle=${SettleSeconds}s, measure=${MeasureSeconds}s, card_times=$CardTimes",
+  "- **Settings:** console=$Profile, settle=${SettleSeconds}s, measure=${MeasureSeconds}s, card_times=$CardTimes",
+  "- **Note:** Approx 1% Low is `1000 / MeanWindowP99Ms` (frame-weighted mean of per-window p99s, not a global percentile).",
   "",
-  "| Run | Avg FPS | Frame ms | CPU Prep | 1% Low | GPU Gfx | GPU Cmp | Draws |",
+  "| Run | Avg FPS | Frame ms | CPU Prep | Approx 1% Low | GPU Gfx | GPU Cmp | Draws |",
   "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
 )
 foreach ($r in $results) {
   $mdLines += ("| {0} | {1:N2} | {2:N2} | {3:N2} | {4} | {5} | {6} | {7:N0} |" -f `
     $r.Run, $r.AvgFps, $r.AvgMs, $r.PrepMs, `
-    $(if ($null -ne $r.OnePctLow) { "{0:N2}" -f $r.OnePctLow } else { '-' }), `
+    $(if ($null -ne $r.ApproxOnePctLow) { "{0:N2}" -f $r.ApproxOnePctLow } else { '-' }), `
     $(if ($null -ne $r.GfxMs) { "{0:N2} ms" -f $r.GfxMs } else { '-' }), `
     $(if ($null -ne $r.CmpMs) { "{0:N2} ms" -f $r.CmpMs } else { '-' }), `
     $r.Draws)

@@ -5,8 +5,9 @@
 .DESCRIPTION
   Compares two larp.exe builds (-LarpExeA vs -LarpExeB) or runs an arbitrary
   JSON matrix of environment/setting configs (-ConfigFile), performing a single
-  crash-safe save backup/restore around the entire matrix and writing Markdown,
-  CSV, and JSON comparison tables.
+  save backup/restore around the entire matrix (restorable via
+  Invoke-LarpBench.ps1 -RestoreSave after an abrupt termination) and writing
+  Markdown, CSV, and JSON comparison tables.
 #>
 [CmdletBinding()]
 param(
@@ -154,27 +155,27 @@ try {
       & $benchScript @p
 
       if ($DryRun) {
-        $rows += [pscustomobject]@{ Config = $cfg.Name; Note = $cfg.Note; AvgFps = $null; OnePct = $null; GfxMs = $null; CmpMs = $null; Draws = $null; Status = 'dry-run' }
+        $rows += [pscustomobject]@{ Config = $cfg.Name; Note = $cfg.Note; AvgFps = $null; ApproxOnePct = $null; GfxMs = $null; CmpMs = $null; Draws = $null; Status = 'dry-run' }
         continue
       }
 
       $s = Get-Content -LiteralPath $summaryPath -Raw | ConvertFrom-Json
       if ($null -eq $baseFps) { $baseFps = [double]$s.AvgFps }
       $rows += [pscustomobject]@{
-        Config = $cfg.Name
-        Note   = $cfg.Note
-        AvgFps = [double]$s.AvgFps
-        OnePct = $s.OnePctLow
-        GfxMs  = $s.GfxMs
-        CmpMs  = $s.CmpMs
-        Draws  = $s.Draws
-        Status = 'ok'
+        Config       = $cfg.Name
+        Note         = $cfg.Note
+        AvgFps       = [double]$s.AvgFps
+        ApproxOnePct = $s.ApproxOnePctLow
+        GfxMs        = $s.GfxMs
+        CmpMs        = $s.CmpMs
+        Draws        = $s.Draws
+        Status       = 'ok'
       }
     } catch {
       $msg = $_.Exception.Message -replace '[\r\n]+', ' '
       [Console]::WriteLine("!!! [$($cfg.Name)] FAILED: $msg")
       $rows += [pscustomobject]@{
-        Config = $cfg.Name; Note = $cfg.Note; AvgFps = $null; OnePct = $null; GfxMs = $null; CmpMs = $null; Draws = $null; Status = "FAIL: $msg"
+        Config = $cfg.Name; Note = $cfg.Note; AvgFps = $null; ApproxOnePct = $null; GfxMs = $null; CmpMs = $null; Draws = $null; Status = "FAIL: $msg"
       }
     }
     if ($idx -lt $configs.Count -and -not $DryRun) { Start-Sleep -Seconds 3 }
@@ -190,7 +191,7 @@ try {
 $mdLines = @(
   "# A/B Matrix Results: $Label ($RunsPerConfig run/config)",
   "",
-  "| Config | Note | Avg FPS | vs Base | 1% Low | GPU Gfx | GPU Cmp | Draws | Status |",
+  "| Config | Note | Avg FPS | vs Base | Approx 1% Low | GPU Gfx | GPU Cmp | Draws | Status |",
   "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |"
 )
 foreach ($r in $rows) {
@@ -205,7 +206,7 @@ foreach ($r in $rows) {
   }
   $mdLines += ("| {0} | {1} | {2:N2} | {3} | {4} | {5} | {6} | {7:N0} | ok |" -f `
     $r.Config, $r.Note, $r.AvgFps, $delta, `
-    $(if ($null -ne $r.OnePct) { "{0:N2}" -f $r.OnePct } else { '-' }), `
+    $(if ($null -ne $r.ApproxOnePct) { "{0:N2}" -f $r.ApproxOnePct } else { '-' }), `
     $(if ($null -ne $r.GfxMs) { "{0:N2} ms" -f $r.GfxMs } else { '-' }), `
     $(if ($null -ne $r.CmpMs) { "{0:N2} ms" -f $r.CmpMs } else { '-' }), `
     $r.Draws)

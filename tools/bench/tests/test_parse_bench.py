@@ -36,9 +36,9 @@ class ParseBenchTests(unittest.TestCase):
         # 250 frames @ 20.00 ms + 250 frames @ 19.23 ms => 19.615 ms/frame => 50.98 fps
         self.assertAlmostEqual(m.avg_ms, 19.61, places=2)
         self.assertAlmostEqual(m.avg_fps, 50.98, places=2)
-        self.assertAlmostEqual(m.p99_ms, 24.0, places=2)
-        self.assertAlmostEqual(m.worst_p99_ms, 25.0, places=2)
-        self.assertAlmostEqual(m.one_pct_low_fps, 1000.0 / 24.0, places=2)
+        self.assertAlmostEqual(m.mean_window_p99_ms, 24.0, places=2)
+        self.assertAlmostEqual(m.worst_window_p99_ms, 25.0, places=2)
+        self.assertAlmostEqual(m.approx_1pct_low_fps, 1000.0 / 24.0, places=2)
         self.assertAlmostEqual(m.gfx_ms, 16.2, places=2)
         self.assertAlmostEqual(m.cmp_ms, 1.1, places=2)
         self.assertTrue(m.fg_marked)
@@ -62,9 +62,9 @@ INFO larp_gpu::cardzones: the card's time by what ran (LARP_CARD_TIMES), per fra
         self.assertEqual(m.windows, 1)
         self.assertEqual(m.frames, 250)
         self.assertAlmostEqual(m.avg_fps, 50.0, places=2)
-        self.assertAlmostEqual(m.p95_ms, 22.0, places=2)
-        self.assertAlmostEqual(m.p99_ms, 25.0, places=2)
-        self.assertAlmostEqual(m.one_pct_low_fps, 40.0, places=2)
+        self.assertAlmostEqual(m.mean_window_p95_ms, 22.0, places=2)
+        self.assertAlmostEqual(m.mean_window_p99_ms, 25.0, places=2)
+        self.assertAlmostEqual(m.approx_1pct_low_fps, 40.0, places=2)
         self.assertAlmostEqual(m.gfx_ms, 16.0, places=2)
         self.assertAlmostEqual(m.cmp_ms, 1.5, places=2)
         self.assertAlmostEqual(m.fg_ms, 2.0, places=2)
@@ -88,7 +88,7 @@ INFO larp_gpu::host: times between presents over 100 frames: shortest 9.50 ms, m
         m = parse_bench.parse_lines(SAMPLE_LOG_B.splitlines(), label="cand", min_draws=400)
         self.assertFalse(m.fg_marked)
         self.assertAlmostEqual(m.fg_ms, 2.0, places=2)
-        self.assertAlmostEqual(m.one_pct_low_fps, 50.0, places=2)
+        self.assertAlmostEqual(m.approx_1pct_low_fps, 50.0, places=2)
 
     def test_reads_utf16_bom_logs_and_renders_markdown_and_csv(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -112,17 +112,30 @@ INFO larp_gpu::host: times between presents over 100 frames: shortest 9.50 ms, m
 
             csv_text = out_csv.read_text(encoding="utf-8")
             self.assertIn("label,windows,frames,avg_fps", csv_text)
+            self.assertIn("approx_1pct_low_fps,mean_window_p50_ms,mean_window_p95_ms,mean_window_p99_ms,worst_window_p99_ms", csv_text)
             self.assertIn("cand,1,300,61.2", csv_text)
 
             md = parse_bench.render_markdown(
                 [parse_bench.parse_file(p1, min_draws=400), parse_bench.parse_file(p2, min_draws=400)]
             )
+            self.assertIn("| Approx 1% Low |", md)
             self.assertIn("| base | 50.98 | base |", md)
             self.assertIn("| cand | 61.20 | +20.05% |", md)
 
     def test_raises_when_no_fps_lines_match(self) -> None:
         with self.assertRaises(ValueError):
             parse_bench.parse_lines(["INFO unrelated line"], label="empty", min_draws=400)
+
+    def test_powershell_cli_contract_matches_larp_run(self) -> None:
+        ps1 = (Path(__file__).resolve().parents[1] / "Invoke-LarpBench.ps1").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("$args.Add('--execute')", ps1)
+        self.assertIn("$args.Add('--console')", ps1)
+        self.assertIn("$envMap['LARP_DATA_DIR'] = $DataDir", ps1)
+        self.assertNotIn("'--profile'", ps1)
+        self.assertNotIn("'--data'", ps1)
+        self.assertNotIn("Get-Process -Name larp | Stop-Process", ps1)
 
 
 if __name__ == "__main__":

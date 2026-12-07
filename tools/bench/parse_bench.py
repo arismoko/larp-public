@@ -1,8 +1,14 @@
 #!/usr/bin/env python3
-"""Parse larp stderr logs into reproducible FPS, 1% low, and GPU-pass reports.
+"""Parse larp stderr logs into reproducible FPS, window-percentile, and GPU-pass reports.
 
 Standard-library only (Python 3.9+). Supports UTF-8, UTF-16 (with BOM), and
 ANSI-colored logs produced by ``larp.exe run``.
+
+Note: ``times between presents`` only reports per-window percentiles, so
+``mean_window_p50_ms`` / ``mean_window_p95_ms`` / ``mean_window_p99_ms`` are
+frame-count-weighted means of those window percentiles (not global percentiles
+across raw frame timestamps), and ``approx_1pct_low_fps`` is
+``1000 / mean_window_p99_ms``.
 """
 
 from __future__ import annotations
@@ -73,11 +79,11 @@ class RunMetrics:
     prep_ms: float
     gpu_wait_ms: float
     avg_draws: float
-    one_pct_low_fps: Optional[float] = None
-    p50_ms: Optional[float] = None
-    p95_ms: Optional[float] = None
-    p99_ms: Optional[float] = None
-    worst_p99_ms: Optional[float] = None
+    approx_1pct_low_fps: Optional[float] = None
+    mean_window_p50_ms: Optional[float] = None
+    mean_window_p95_ms: Optional[float] = None
+    mean_window_p99_ms: Optional[float] = None
+    worst_window_p99_ms: Optional[float] = None
     gfx_ms: Optional[float] = None
     cmp_ms: Optional[float] = None
     fg_ms: Optional[float] = None
@@ -210,13 +216,16 @@ def parse_lines(
         avg_draws = sum(s[4] for s in fps_samples) / n
 
     total_frames = sum(s[0] for s in interval_samples)
-    p50_ms = p95_ms = p99_ms = worst_p99_ms = one_pct_low_fps = None
+    mean_window_p50_ms = mean_window_p95_ms = mean_window_p99_ms = None
+    worst_window_p99_ms = approx_1pct_low_fps = None
     if total_frames > 0:
-        p50_ms = sum(s[1] * s[0] for s in interval_samples) / total_frames
-        p95_ms = sum(s[2] * s[0] for s in interval_samples) / total_frames
-        p99_ms = sum(s[3] * s[0] for s in interval_samples) / total_frames
-        worst_p99_ms = max(s[3] for s in interval_samples)
-        one_pct_low_fps = (1000.0 / p99_ms) if p99_ms > 0.0 else 0.0
+        mean_window_p50_ms = sum(s[1] * s[0] for s in interval_samples) / total_frames
+        mean_window_p95_ms = sum(s[2] * s[0] for s in interval_samples) / total_frames
+        mean_window_p99_ms = sum(s[3] * s[0] for s in interval_samples) / total_frames
+        worst_window_p99_ms = max(s[3] for s in interval_samples)
+        approx_1pct_low_fps = (
+            (1000.0 / mean_window_p99_ms) if mean_window_p99_ms > 0.0 else 0.0
+        )
 
     gfx_ms = cmp_ms = fg_ms = between_lists_ms = None
     fg_marked = False
@@ -276,11 +285,21 @@ def parse_lines(
         prep_ms=round(prep_ms, 2),
         gpu_wait_ms=round(gpu_wait_ms, 2),
         avg_draws=round(avg_draws, 1),
-        one_pct_low_fps=round(one_pct_low_fps, 2) if one_pct_low_fps is not None else None,
-        p50_ms=round(p50_ms, 2) if p50_ms is not None else None,
-        p95_ms=round(p95_ms, 2) if p95_ms is not None else None,
-        p99_ms=round(p99_ms, 2) if p99_ms is not None else None,
-        worst_p99_ms=round(worst_p99_ms, 2) if worst_p99_ms is not None else None,
+        approx_1pct_low_fps=(
+            round(approx_1pct_low_fps, 2) if approx_1pct_low_fps is not None else None
+        ),
+        mean_window_p50_ms=(
+            round(mean_window_p50_ms, 2) if mean_window_p50_ms is not None else None
+        ),
+        mean_window_p95_ms=(
+            round(mean_window_p95_ms, 2) if mean_window_p95_ms is not None else None
+        ),
+        mean_window_p99_ms=(
+            round(mean_window_p99_ms, 2) if mean_window_p99_ms is not None else None
+        ),
+        worst_window_p99_ms=(
+            round(worst_window_p99_ms, 2) if worst_window_p99_ms is not None else None
+        ),
         gfx_ms=round(gfx_ms, 2) if gfx_ms is not None else None,
         cmp_ms=round(cmp_ms, 2) if cmp_ms is not None else None,
         fg_ms=round(fg_ms, 2) if fg_ms is not None else None,
@@ -312,7 +331,7 @@ def render_markdown(runs: Sequence[RunMetrics]) -> str:
         return ""
     base_fps = runs[0].avg_fps
     lines = [
-        "| Run | Avg FPS | vs Base | 1% Low | Frame ms | CPU Prep | GPU Gfx | GPU Cmp | Draws |",
+        "| Run | Avg FPS | vs Base | Approx 1% Low | Frame ms | CPU Prep | GPU Gfx | GPU Cmp | Draws |",
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for i, r in enumerate(runs):
@@ -323,7 +342,7 @@ def render_markdown(runs: Sequence[RunMetrics]) -> str:
             delta = f"{pct:+.2f}%"
         lines.append(
             f"| {r.label} | {r.avg_fps:.2f} | {delta} | "
-            f"{_fmt(r.one_pct_low_fps)} | {r.avg_ms:.2f} ms | {r.prep_ms:.2f} ms | "
+            f"{_fmt(r.approx_1pct_low_fps)} | {r.avg_ms:.2f} ms | {r.prep_ms:.2f} ms | "
             f"{_fmt(r.gfx_ms, ' ms')} | {_fmt(r.cmp_ms, ' ms')} | {r.avg_draws:,.0f} |"
         )
     return "\n".join(lines) + "\n"
@@ -337,11 +356,11 @@ CSV_FIELDS = [
     "avg_ms",
     "prep_ms",
     "gpu_wait_ms",
-    "one_pct_low_fps",
-    "p50_ms",
-    "p95_ms",
-    "p99_ms",
-    "worst_p99_ms",
+    "approx_1pct_low_fps",
+    "mean_window_p50_ms",
+    "mean_window_p95_ms",
+    "mean_window_p99_ms",
+    "worst_window_p99_ms",
     "gfx_ms",
     "cmp_ms",
     "fg_ms",
