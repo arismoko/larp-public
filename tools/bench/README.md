@@ -5,10 +5,10 @@ Machine-agnostic Windows benchmark and A/B comparison scripts for `larp`. Works 
 ## Features
 
 - **Zero hardcoded paths or global mutations:** launches `larp.exe run <exe> --execute --console <series-s|series-x>` directly with isolated per-run child environment variables (`LARP_DATA_DIR`, `LARP_INPUT_SCRIPT`, etc.) and only stops its own launched PID.
-- **Automated world entry & repeatable camera motion:** uses `larp`'s built-in `LARP_INPUT_SCRIPT` (pressing `A` to load the latest save, followed by a steady right-stick camera pan, or a custom input script / `LARP_BENCH_MODE` when supported).
+- **Automated world entry & repeatable camera motion:** uses `larp`'s built-in `LARP_INPUT_SCRIPT` (pressing `A` to load the latest save, followed by a steady right-stick camera pan, or a custom input script via `-InputScript`).
 - **Save backup & restore:** optionally backs up your real saves once to `<OutDir>\save-backups\bench-orig-*` (or `-SaveBackupRoot`), copies a dedicated benchmark save before each run, and restores your saves in `finally` on normal exit or Ctrl+C. If PowerShell is forcibly killed or power is lost (bypassing `finally`), the backup remains intact and can be restored immediately with `-RestoreSave` (and is reused automatically on the next benchmark run).
-- **Cold-compile protection:** detects `warm_stamp changed` / long pipeline compilation holds and automatically performs a single warm retry after pipelines flush so cold compiles do not skew FPS numbers.
-- **Built-in telemetry parsing:** parses `larp_gpu::host` FPS/CPU prep/draws (frame-weighted across windows), `times between presents` (frame-weighted mean of per-window p50/p95/p99 and an approximate 1% low `1000 / mean_window_p99_ms`, not global percentiles from raw frame samples), `LARP_CARD_TIMES` GPU queue + top-10 heaviest passes, and optional screenshot mean-RGB black-screen checks.
+- **Cold-compile protection:** waits up to `-CompileTimeoutSeconds` for `pipelines: every queued one is made` and performs a single clean warm retry if the initial pipeline hold outlasted the menu input script.
+- **Built-in telemetry parsing:** pairs each `times between presents` line with its following `larp_gpu::host` FPS/CPU prep/draws line and `LARP_CARD_TIMES` line (matching `crates/larp-gpu/src/host.rs` emission order), computes frame-weighted averages across windows with paired counts (reporting any windows missing frame counts), `mean_window_p50_ms`/`p95`/`p99` and an approximate 1% low `1000 / mean_window_p99_ms` (not global percentiles from raw frame samples), GPU queue + top-10 heaviest passes, and optional screenshot mean-RGB black-screen checks.
 - **Outputs:** writes JSON, CSV, and GitHub-ready Markdown tables.
 
 ## Quickstart

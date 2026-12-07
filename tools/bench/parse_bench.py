@@ -54,9 +54,6 @@ FG_DIRECT_RE = re.compile(
     r"(?i)layer:\s*(FG\b|FSR FG|DLSS FG|MVFG|upscaler)|frame gen|dlssfg"
 )
 
-BENCH_SPEED_RE = re.compile(r"speed=(?P<speed>\d+(?:\.\d+)?)\s*km/h")
-BENCH_DIST_RE = re.compile(r"dist=(?P<dist>\d+(?:\.\d+)?)\s*m")
-
 CARDZONES_MARKER = (
     "the heaviest as ms a frame (stretches a frame, the longest stretch in ms): "
 )
@@ -79,6 +76,7 @@ class RunMetrics:
     prep_ms: float
     gpu_wait_ms: float
     avg_draws: float
+    missing_frame_count_windows: int = 0
     approx_1pct_low_fps: Optional[float] = None
     mean_window_p50_ms: Optional[float] = None
     mean_window_p95_ms: Optional[float] = None
@@ -90,8 +88,6 @@ class RunMetrics:
     fg_marked: bool = False
     between_lists_ms: Optional[float] = None
     top_passes: List[PassTiming] = field(default_factory=list)
-    bench_speed_avg_kmh: Optional[float] = None
-    bench_total_dist_m: Optional[float] = None
 
 
 def strip_ansi(text: str) -> str:
@@ -115,26 +111,47 @@ def parse_lines(
     min_draws: int = 0,
     top_n: int = 10,
 ) -> RunMetrics:
+    # Real larp logs emit per-window lines in this order (crates/larp-gpu/src/host.rs):
+    #   1. times between presents over N frames: ...      (INTERVAL_RE)
+    #   2. X.X fps, Y.Y ms/frame (...), D draws/frame     (FPS_RE)
+    #   3. the card's time by what ran (LARP_CARD_TIMES)  (CARDZONES_RE)
+    # Buffer the pending interval line and pair it with the following FPS line so
+    # min_draws filters all three lines for the same telemetry window.
     # Each accepted telemetry window: [fps, ms, prep, gpu_wait, draws, frames_or_0]
     fps_samples: List[List[float]] = []
     interval_samples: List[Tuple[int, float, float, float]] = []
     cz_samples: List[Tuple[int, float, float]] = []
     pass_weighted: dict[str, float] = {}
     total_cz_frames = 0
-    bench_speeds: List[float] = []
-    bench_max_dist: Optional[float] = None
-    window_accepted = min_draws <= 0
+    pending_interval: Optional[Tuple[int, float, float, float]] = None
+    window_accepted = False
 
     for raw_line in lines:
         line = strip_ansi(raw_line).strip()
         if not line:
             continue
 
+        m = INTERVAL_RE.search(line)
+        if m:
+            pending_interval = (
+                int(m.group("frames")),
+                float(m.group("p50")),
+                float(m.group("p95")),
+                float(m.group("p99")),
+            )
+            continue
+
         m = FPS_RE.search(line)
         if m:
             draws = int(m.group("draws"))
             window_accepted = draws >= min_draws
+            iv = pending_interval
+            pending_interval = None
             if window_accepted:
+                frames = 0.0
+                if iv is not None:
+                    interval_samples.append(iv)
+                    frames = float(iv[0])
                 fps_samples.append(
                     [
                         float(m.group("fps")),
@@ -142,26 +159,9 @@ def parse_lines(
                         float(m.group("prep")),
                         float(m.group("gpu_wait")),
                         float(draws),
-                        0.0,
+                        frames,
                     ]
                 )
-            continue
-
-        m = INTERVAL_RE.search(line)
-        if m:
-            if not window_accepted:
-                continue
-            frames = int(m.group("frames"))
-            interval_samples.append(
-                (
-                    frames,
-                    float(m.group("p50")),
-                    float(m.group("p95")),
-                    float(m.group("p99")),
-                )
-            )
-            if fps_samples and fps_samples[-1][5] == 0.0:
-                fps_samples[-1][5] = float(frames)
             continue
 
         m = CARDZONES_RE.search(line)
@@ -187,27 +187,19 @@ def parse_lines(
                         pass_weighted[name] = pass_weighted.get(name, 0.0) + val * cf
             continue
 
-        if "[bench-drive]" in line:
-            sm = BENCH_SPEED_RE.search(line)
-            if sm:
-                bench_speeds.append(float(sm.group("speed")))
-            dm = BENCH_DIST_RE.search(line)
-            if dm:
-                d = float(dm.group("dist"))
-                if bench_max_dist is None or d > bench_max_dist:
-                    bench_max_dist = d
-
     if not fps_samples:
         raise ValueError(f"No FPS lines found for '{label}' (min_draws={min_draws})")
 
     n = len(fps_samples)
-    if all(s[5] > 0.0 for s in fps_samples):
-        total_w = sum(s[5] for s in fps_samples)
-        avg_ms = sum(s[1] * s[5] for s in fps_samples) / total_w
+    weighted = [s for s in fps_samples if s[5] > 0.0]
+    missing_frame_count_windows = n - len(weighted)
+    if weighted:
+        total_w = sum(s[5] for s in weighted)
+        avg_ms = sum(s[1] * s[5] for s in weighted) / total_w
         avg_fps = (1000.0 / avg_ms) if avg_ms > 0.0 else 0.0
-        prep_ms = sum(s[2] * s[5] for s in fps_samples) / total_w
-        gpu_wait_ms = sum(s[3] * s[5] for s in fps_samples) / total_w
-        avg_draws = sum(s[4] * s[5] for s in fps_samples) / total_w
+        prep_ms = sum(s[2] * s[5] for s in weighted) / total_w
+        gpu_wait_ms = sum(s[3] * s[5] for s in weighted) / total_w
+        avg_draws = sum(s[4] * s[5] for s in weighted) / total_w
     else:
         avg_ms = sum(s[1] for s in fps_samples) / n
         avg_fps = sum(s[0] for s in fps_samples) / n
@@ -215,13 +207,14 @@ def parse_lines(
         gpu_wait_ms = sum(s[3] for s in fps_samples) / n
         avg_draws = sum(s[4] for s in fps_samples) / n
 
-    total_frames = sum(s[0] for s in interval_samples)
+    total_frames = int(sum(s[5] for s in weighted))
+    interval_frames = sum(s[0] for s in interval_samples)
     mean_window_p50_ms = mean_window_p95_ms = mean_window_p99_ms = None
     worst_window_p99_ms = approx_1pct_low_fps = None
-    if total_frames > 0:
-        mean_window_p50_ms = sum(s[1] * s[0] for s in interval_samples) / total_frames
-        mean_window_p95_ms = sum(s[2] * s[0] for s in interval_samples) / total_frames
-        mean_window_p99_ms = sum(s[3] * s[0] for s in interval_samples) / total_frames
+    if interval_frames > 0:
+        mean_window_p50_ms = sum(s[1] * s[0] for s in interval_samples) / interval_frames
+        mean_window_p95_ms = sum(s[2] * s[0] for s in interval_samples) / interval_frames
+        mean_window_p99_ms = sum(s[3] * s[0] for s in interval_samples) / interval_frames
         worst_window_p99_ms = max(s[3] for s in interval_samples)
         approx_1pct_low_fps = (
             (1000.0 / mean_window_p99_ms) if mean_window_p99_ms > 0.0 else 0.0
@@ -272,10 +265,6 @@ def parse_lines(
             p for p in all_passes if not p.name.startswith("between lists")
         ][:top_n]
 
-    bench_speed_avg = (
-        sum(bench_speeds) / len(bench_speeds) if bench_speeds else None
-    )
-
     return RunMetrics(
         label=label,
         windows=n,
@@ -285,6 +274,7 @@ def parse_lines(
         prep_ms=round(prep_ms, 2),
         gpu_wait_ms=round(gpu_wait_ms, 2),
         avg_draws=round(avg_draws, 1),
+        missing_frame_count_windows=missing_frame_count_windows,
         approx_1pct_low_fps=(
             round(approx_1pct_low_fps, 2) if approx_1pct_low_fps is not None else None
         ),
@@ -306,8 +296,6 @@ def parse_lines(
         fg_marked=fg_marked,
         between_lists_ms=round(between_lists_ms, 3) if between_lists_ms is not None else None,
         top_passes=[PassTiming(name=p.name, ms=round(p.ms, 3)) for p in top_passes],
-        bench_speed_avg_kmh=round(bench_speed_avg, 1) if bench_speed_avg is not None else None,
-        bench_total_dist_m=round(bench_max_dist, 1) if bench_max_dist is not None else None,
     )
 
 
@@ -326,6 +314,22 @@ def _fmt(value: Optional[float], suffix: str = "", digits: int = 2) -> str:
     return f"{value:.{digits}f}{suffix}"
 
 
+def _missing_count_note(r: RunMetrics) -> Optional[str]:
+    if r.missing_frame_count_windows <= 0:
+        return None
+    if r.missing_frame_count_windows >= r.windows:
+        return (
+            f"Note: {r.label} had no paired frame counts (0/{r.windows} windows); "
+            "averages fell back to unweighted window means."
+        )
+    weighted_n = r.windows - r.missing_frame_count_windows
+    return (
+        f"Note: {r.label} lacked paired frame counts on "
+        f"{r.missing_frame_count_windows}/{r.windows} windows; "
+        f"averages are frame-weighted over the remaining {weighted_n} windows."
+    )
+
+
 def render_markdown(runs: Sequence[RunMetrics]) -> str:
     if not runs:
         return ""
@@ -334,6 +338,7 @@ def render_markdown(runs: Sequence[RunMetrics]) -> str:
         "| Run | Avg FPS | vs Base | Approx 1% Low | Frame ms | CPU Prep | GPU Gfx | GPU Cmp | Draws |",
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
+    notes: List[str] = []
     for i, r in enumerate(runs):
         if i == 0 or base_fps <= 0:
             delta = "base"
@@ -345,6 +350,12 @@ def render_markdown(runs: Sequence[RunMetrics]) -> str:
             f"{_fmt(r.approx_1pct_low_fps)} | {r.avg_ms:.2f} ms | {r.prep_ms:.2f} ms | "
             f"{_fmt(r.gfx_ms, ' ms')} | {_fmt(r.cmp_ms, ' ms')} | {r.avg_draws:,.0f} |"
         )
+        note = _missing_count_note(r)
+        if note:
+            notes.append(note)
+    if notes:
+        lines.append("")
+        lines.extend(notes)
     return "\n".join(lines) + "\n"
 
 
@@ -352,6 +363,7 @@ CSV_FIELDS = [
     "label",
     "windows",
     "frames",
+    "missing_frame_count_windows",
     "avg_fps",
     "avg_ms",
     "prep_ms",
@@ -366,8 +378,6 @@ CSV_FIELDS = [
     "fg_ms",
     "between_lists_ms",
     "avg_draws",
-    "bench_speed_avg_kmh",
-    "bench_total_dist_m",
 ]
 
 
@@ -403,6 +413,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     runs = [parse_file(p, min_draws=args.min_draws) for p in args.logs]
+    for r in runs:
+        note = _missing_count_note(r)
+        if note:
+            sys.stderr.write(note + "\n")
 
     if args.json:
         args.json.write_text(

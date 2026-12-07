@@ -52,13 +52,6 @@ param(
   [double]$PanStickY = 0.0,
   [int]$PanStartSec = 0,
 
-  [ValidateSet('', 'flythrough', 'drive')]
-  [string]$BenchMode = '',
-  [double]$BenchSpeed = 0.0,
-  [double]$BenchTraffic = 1.0,
-  [double]$BenchAltitude = 35.0,
-  [string]$BenchWaypoints = '',
-
   [string]$BenchSaveDir = '',
   [string]$GameSavesDir = '',
   [string]$SaveBackupRoot = '',
@@ -287,18 +280,10 @@ function Build-RunEnv([string]$GeneratedInputPath) {
   if ($PerfOverlay) { $envMap['LARP_PERF_OVERLAY'] = '1' }
   if ($Resolution)  { $envMap['LARP_RESOLUTION']   = $Resolution }
   if ($DisplayMode) { $envMap['LARP_DISPLAY_MODE'] = $DisplayMode }
-  if ($Monitor)     { $envMap['LARP_MONITOR']      = $Monitor }
   if ($FrameRate -gt 0) { $envMap['LARP_FRAME_RATE'] = [string]$FrameRate }
   if ($null -ne $NoTearing) { $envMap['LARP_NO_TEARING'] = if ($NoTearing) { '1' } else { '0' } }
   if ($UpscalerScale) { $envMap['LARP_UPSCALER_SCALE'] = $UpscalerScale }
   if ($FrameGen)      { $envMap['LARP_FRAME_GENERATION'] = $FrameGen }
-  if ($BenchMode) {
-    $envMap['LARP_BENCH_MODE']    = $BenchMode
-    $envMap['LARP_BENCH_TRAFFIC'] = [string]$BenchTraffic
-    if ($BenchSpeed -gt 0.0) { $envMap['LARP_BENCH_SPEED'] = [string]$BenchSpeed }
-    if ($BenchMode -eq 'flythrough') { $envMap['LARP_BENCH_ALTITUDE'] = [string]$BenchAltitude }
-    if ($BenchWaypoints) { $envMap['LARP_BENCH_WAYPOINTS'] = $BenchWaypoints }
-  }
   foreach ($k in ($EnvOverrides.Keys | Sort-Object)) {
     $envMap[$k] = [string]$EnvOverrides[$k]
   }
@@ -321,40 +306,45 @@ function Build-LarpArgs([string]$ResolvedGameExe) {
 }
 
 function Parse-LogSlice([string[]]$SliceLines, [int]$RunIdx, [double]$HoldEndSec, [string]$RawPath) {
+  # Real larp logs emit per-window lines in this order (crates/larp-gpu/src/host.rs):
+  #   1. times between presents over N frames: ...
+  #   2. X.X fps, Y.Y ms/frame (...), D draws/frame
+  #   3. the card's time by what ran (LARP_CARD_TIMES), per frame over N frames: ...
   $fpsSamples = @()
   $intervalSamples = @()
   $czSamples = @()
   $passWeightedMs = @{}
   $totalCzFrames = 0
-  $benchSpeeds = @()
-  $benchMaxDist = $null
-  $windowAccepted = ($MinDraws -le 0)
+  $pendingInterval = $null
+  $windowAccepted = $false
 
   foreach ($line in $SliceLines) {
-    if ($line -match '(?<fps>\d+\.\d+) fps, (?<ms>\d+\.\d+) ms/frame \((?<prep>\d+\.\d+) ms preparing: copies (?<copy_ms>\d+\.\d+) ms (?<copy_mb>\d+\.\d+) MB; (?<gpu_wait>\d+\.\d+) ms on the GPU; (?<back_ms>\d+\.\d+) ms copying back (?<back_mb>\d+\.\d+) MB\), (?<draws>\d+) draws/frame') {
+    if ($line -match 'times between presents over (?<frames>\d+) frames: shortest (?<min>\d+\.\d+) ms, median (?<p50>\d+\.\d+), 95th percentile (?<p95>\d+\.\d+), 99th (?<p99>\d+\.\d+), longest (?<max>\d+\.\d+)') {
+      $pendingInterval = [pscustomobject]@{
+        Frames = [int]$Matches['frames']
+        P50    = [double]$Matches['p50']
+        P95    = [double]$Matches['p95']
+        P99    = [double]$Matches['p99']
+      }
+    } elseif ($line -match '(?<fps>\d+\.\d+) fps, (?<ms>\d+\.\d+) ms/frame \((?<prep>\d+\.\d+) ms preparing: copies (?<copy_ms>\d+\.\d+) ms (?<copy_mb>\d+\.\d+) MB; (?<gpu_wait>\d+\.\d+) ms on the GPU; (?<back_ms>\d+\.\d+) ms copying back (?<back_mb>\d+\.\d+) MB\), (?<draws>\d+) draws/frame') {
       $draws = [int]$Matches['draws']
       $windowAccepted = ($draws -ge $MinDraws)
+      $iv = $pendingInterval
+      $pendingInterval = $null
       if ($windowAccepted) {
+        $fr = 0
+        if ($null -ne $iv) {
+          $intervalSamples += $iv
+          $fr = $iv.Frames
+        }
         $fpsSamples += [pscustomobject]@{
           Fps     = [double]$Matches['fps']
           Ms      = [double]$Matches['ms']
           PrepMs  = [double]$Matches['prep']
           GpuWait = [double]$Matches['gpu_wait']
           Draws   = $draws
-          Frames  = 0
+          Frames  = $fr
         }
-      }
-    } elseif ($line -match 'times between presents over (?<frames>\d+) frames: shortest (?<min>\d+\.\d+) ms, median (?<p50>\d+\.\d+), 95th percentile (?<p95>\d+\.\d+), 99th (?<p99>\d+\.\d+), longest (?<max>\d+\.\d+)') {
-      if (-not $windowAccepted) { continue }
-      $fr = [int]$Matches['frames']
-      $intervalSamples += [pscustomobject]@{
-        Frames = $fr
-        P50    = [double]$Matches['p50']
-        P95    = [double]$Matches['p95']
-        P99    = [double]$Matches['p99']
-      }
-      if ($fpsSamples.Count -gt 0 -and $fpsSamples[$fpsSamples.Count - 1].Frames -eq 0) {
-        $fpsSamples[$fpsSamples.Count - 1].Frames = $fr
       }
     } elseif ($line -match "the card's time by what ran \(LARP_CARD_TIMES\), per frame over (?<frames>\d+) frames: graphics queue (?<gfx>\d+\.\d+) ms in \d+ kinds, compute queue (?<cmp>\d+\.\d+) ms") {
       if (-not $windowAccepted) { continue }
@@ -383,12 +373,6 @@ function Parse-LogSlice([string[]]$SliceLines, [int]$RunIdx, [double]$HoldEndSec
           }
         }
       }
-    } elseif ($line -match '\[bench-drive\]') {
-      if ($line -match 'speed=([0-9]+(?:\.[0-9]+)?)\s*km/h') { $benchSpeeds += [double]$Matches[1] }
-      if ($line -match 'dist=([0-9]+(?:\.[0-9]+)?)\s*m') {
-        $d = [double]$Matches[1]
-        if ($null -eq $benchMaxDist -or $d -gt $benchMaxDist) { $benchMaxDist = $d }
-      }
     }
   }
 
@@ -396,26 +380,32 @@ function Parse-LogSlice([string[]]$SliceLines, [int]$RunIdx, [double]$HoldEndSec
     throw "No FPS lines captured in measurement window ($($SliceLines.Count) lines)"
   }
 
-  $allWeighted = (@($fpsSamples | Where-Object { $_.Frames -le 0 }).Count -eq 0)
-  if ($allWeighted) {
-    $totalW   = ($fpsSamples | Measure-Object -Property Frames -Sum).Sum
-    $avgMs    = (($fpsSamples | ForEach-Object { $_.Ms * $_.Frames } | Measure-Object -Sum).Sum) / $totalW
+  $weighted = @($fpsSamples | Where-Object { $_.Frames -gt 0 })
+  $missingCountWindows = $fpsSamples.Count - $weighted.Count
+  if ($weighted.Count -gt 0) {
+    $totalW   = ($weighted | Measure-Object -Property Frames -Sum).Sum
+    $avgMs    = (($weighted | ForEach-Object { $_.Ms * $_.Frames } | Measure-Object -Sum).Sum) / $totalW
     $avgFps   = if ($avgMs -gt 0.0) { 1000.0 / $avgMs } else { 0.0 }
-    $avgPrep  = (($fpsSamples | ForEach-Object { $_.PrepMs * $_.Frames } | Measure-Object -Sum).Sum) / $totalW
-    $avgDraws = (($fpsSamples | ForEach-Object { $_.Draws * $_.Frames } | Measure-Object -Sum).Sum) / $totalW
+    $avgPrep  = (($weighted | ForEach-Object { $_.PrepMs * $_.Frames } | Measure-Object -Sum).Sum) / $totalW
+    $avgDraws = (($weighted | ForEach-Object { $_.Draws * $_.Frames } | Measure-Object -Sum).Sum) / $totalW
+    if ($missingCountWindows -gt 0) {
+      Write-Log "Warning: Run $RunIdx lacked paired frame counts on $missingCountWindows/$($fpsSamples.Count) windows; averages are frame-weighted over the remaining $($weighted.Count) windows."
+    }
   } else {
+    $totalW   = 0
     $avgFps   = ($fpsSamples | Measure-Object -Property Fps -Average).Average
     $avgMs    = ($fpsSamples | Measure-Object -Property Ms -Average).Average
     $avgPrep  = ($fpsSamples | Measure-Object -Property PrepMs -Average).Average
     $avgDraws = ($fpsSamples | Measure-Object -Property Draws -Average).Average
+    Write-Log "Warning: Run $RunIdx had no paired frame counts (0/$($fpsSamples.Count) windows); averages fell back to unweighted window means."
   }
-  $totalFrames = ($intervalSamples | Measure-Object -Property Frames -Sum).Sum
+  $intervalFrames = if ($intervalSamples.Count -gt 0) { ($intervalSamples | Measure-Object -Property Frames -Sum).Sum } else { 0 }
 
   $p50Ms = $null; $p95Ms = $null; $p99Ms = $null; $worstP99 = $null; $onePctLow = $null
-  if ($intervalSamples.Count -gt 0 -and $totalFrames -gt 0) {
-    $p50Ms = (($intervalSamples | ForEach-Object { $_.P50 * $_.Frames } | Measure-Object -Sum).Sum) / $totalFrames
-    $p95Ms = (($intervalSamples | ForEach-Object { $_.P95 * $_.Frames } | Measure-Object -Sum).Sum) / $totalFrames
-    $p99Ms = (($intervalSamples | ForEach-Object { $_.P99 * $_.Frames } | Measure-Object -Sum).Sum) / $totalFrames
+  if ($intervalSamples.Count -gt 0 -and $intervalFrames -gt 0) {
+    $p50Ms = (($intervalSamples | ForEach-Object { $_.P50 * $_.Frames } | Measure-Object -Sum).Sum) / $intervalFrames
+    $p95Ms = (($intervalSamples | ForEach-Object { $_.P95 * $_.Frames } | Measure-Object -Sum).Sum) / $intervalFrames
+    $p99Ms = (($intervalSamples | ForEach-Object { $_.P99 * $_.Frames } | Measure-Object -Sum).Sum) / $intervalFrames
     $worstP99 = ($intervalSamples | Measure-Object -Property P99 -Maximum).Maximum
     $onePctLow = if ($p99Ms -gt 0) { 1000.0 / $p99Ms } else { 0.0 }
   }
@@ -448,28 +438,27 @@ function Parse-LogSlice([string[]]$SliceLines, [int]$RunIdx, [double]$HoldEndSec
   }
 
   return [pscustomobject]@{
-    Run              = $RunIdx
-    Windows          = $fpsSamples.Count
-    Frames           = $totalFrames
-    AvgFps           = [math]::Round($avgFps, 2)
-    AvgMs            = [math]::Round($avgMs, 2)
-    PrepMs           = [math]::Round($avgPrep, 2)
-    ApproxOnePctLow  = if ($null -ne $onePctLow) { [math]::Round($onePctLow, 2) } else { $null }
-    MeanWindowP50Ms  = if ($null -ne $p50Ms) { [math]::Round($p50Ms, 2) } else { $null }
-    MeanWindowP95Ms  = if ($null -ne $p95Ms) { [math]::Round($p95Ms, 2) } else { $null }
-    MeanWindowP99Ms  = if ($null -ne $p99Ms) { [math]::Round($p99Ms, 2) } else { $null }
-    WorstWindowP99Ms = if ($null -ne $worstP99) { [math]::Round($worstP99, 2) } else { $null }
-    GfxMs            = if ($null -ne $gfxMs) { [math]::Round($gfxMs, 2) } else { $null }
-    CmpMs            = if ($null -ne $cmpMs) { [math]::Round($cmpMs, 2) } else { $null }
-    FgMs             = if ($null -ne $fgMs) { [math]::Round($fgMs, 2) } else { $null }
-    FgMarked         = $fgMarked
-    BetweenListsMs   = $betweenListsMs
-    Draws            = [math]::Round($avgDraws, 1)
-    HoldEndSec       = $HoldEndSec
-    TopPasses        = $topPasses
-    BenchSpeedKmh    = if ($benchSpeeds.Count -gt 0) { [math]::Round(($benchSpeeds | Measure-Object -Average).Average, 1) } else { $null }
-    BenchDistM       = if ($null -ne $benchMaxDist) { [math]::Round($benchMaxDist, 1) } else { $null }
-    RawSlice         = $RawPath
+    Run                      = $RunIdx
+    Windows                  = $fpsSamples.Count
+    Frames                   = $totalW
+    MissingFrameCountWindows = $missingCountWindows
+    AvgFps                   = [math]::Round($avgFps, 2)
+    AvgMs                    = [math]::Round($avgMs, 2)
+    PrepMs                   = [math]::Round($avgPrep, 2)
+    ApproxOnePctLow          = if ($null -ne $onePctLow) { [math]::Round($onePctLow, 2) } else { $null }
+    MeanWindowP50Ms          = if ($null -ne $p50Ms) { [math]::Round($p50Ms, 2) } else { $null }
+    MeanWindowP95Ms          = if ($null -ne $p95Ms) { [math]::Round($p95Ms, 2) } else { $null }
+    MeanWindowP99Ms          = if ($null -ne $p99Ms) { [math]::Round($p99Ms, 2) } else { $null }
+    WorstWindowP99Ms         = if ($null -ne $worstP99) { [math]::Round($worstP99, 2) } else { $null }
+    GfxMs                    = if ($null -ne $gfxMs) { [math]::Round($gfxMs, 2) } else { $null }
+    CmpMs                    = if ($null -ne $cmpMs) { [math]::Round($cmpMs, 2) } else { $null }
+    FgMs                     = if ($null -ne $fgMs) { [math]::Round($fgMs, 2) } else { $null }
+    FgMarked                 = $fgMarked
+    BetweenListsMs           = $betweenListsMs
+    Draws                    = [math]::Round($avgDraws, 1)
+    HoldEndSec               = $HoldEndSec
+    TopPasses                = $topPasses
+    RawSlice                 = $RawPath
   }
 }
 
@@ -522,7 +511,7 @@ if (-not $effectiveInputScript) {
   foreach ($sec in $InputAt) {
     $inputLines += "${sec}s press A 200"
   }
-  if (-not $BenchMode -and ($PanStickX -ne 0.0 -or $PanStickY -ne 0.0)) {
+  if ($PanStickX -ne 0.0 -or $PanStickY -ne 0.0) {
     $maxInput = ($InputAt | Measure-Object -Maximum).Maximum
     $panAt = if ($PanStartSec -gt 0) { $PanStartSec } else { $maxInput + 2 }
     $sx = $PanStickX.ToString('0.###', [System.Globalization.CultureInfo]::InvariantCulture)
@@ -614,11 +603,10 @@ function Invoke-SingleRun([int]$RunIdx, [switch]$IsWarmRetry) {
     }
 
     $holdEndSec = $null
-    $warmChanged = $false
     $inWorldAt = $null
     $lastDraws = 0
     $lastFps = 0.0
-    $deadline = (Get-Date).AddSeconds($EnterTimeoutSeconds)
+    $deadline = (Get-Date).AddSeconds([math]::Max($EnterTimeoutSeconds, $CompileTimeoutSeconds))
 
     while ((Get-Date) -lt $deadline) {
       Start-Sleep -Seconds 2
@@ -627,30 +615,14 @@ function Invoke-SingleRun([int]$RunIdx, [switch]$IsWarmRetry) {
       $raw = Get-Content -LiteralPath $errLog -ErrorAction SilentlyContinue
       if (-not $raw) { continue }
 
-      if (-not $warmChanged -and ($raw | Where-Object { $_ -like '*warm_stamp changed*' } | Select-Object -First 1)) {
-        if ($IsWarmRetry) { throw "Warm relaunch still logged 'warm_stamp changed'" }
-        $warmChanged = $true
-        Write-Log "Cold compile detected (warm_stamp changed); extending timeout to ${CompileTimeoutSeconds}s..."
-        $deadline = (Get-Date).AddSeconds($CompileTimeoutSeconds)
-      }
-
       if ($null -eq $holdEndSec) {
         $h = $raw | Where-Object { $_ -like '*every queued one is made*' } | Select-Object -First 1
         if ($h) {
           $holdEndSec = [math]::Round(((Get-Date) - $t0).TotalSeconds, 1)
           Write-Log "Menu hold ended at +${holdEndSec}s"
           $maxInput = ($InputAt | Measure-Object -Maximum).Maximum
-          if (-not $IsWarmRetry -and ($holdEndSec -ge ($maxInput - 1) -or ($warmChanged -and $holdEndSec -ge 15.0))) {
-            Write-Log "Waiting up to 120s for pipeline library flush before warm retry..."
-            $flushDeadline = (Get-Date).AddSeconds(120)
-            while ((Get-Date) -lt $flushDeadline -and -not $proc.HasExited) {
-              $fRaw = Get-Content -LiteralPath $errLog -ErrorAction SilentlyContinue
-              if ($fRaw | Where-Object { (Strip-Ansi $_) -match 'pipeline library: flushed.*domain="graphics"' } | Select-Object -First 1) {
-                Start-Sleep -Seconds 10
-                break
-              }
-              Start-Sleep -Seconds 2
-            }
+          if (-not $IsWarmRetry -and $holdEndSec -ge ($maxInput - 1)) {
+            Write-Log "Menu hold outlasted input script (${holdEndSec}s >= ${maxInput}s); closing cleanly for one warm retry..."
             $didWarmRetry = $true
             break
           }
@@ -781,7 +753,7 @@ $csvPath  = Join-Path $resolvedOutDir "$Label.summary.csv"
 $mdPath   = Join-Path $resolvedOutDir "$Label.summary.md"
 
 $summary | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $jsonPath -Encoding UTF8
-$results | Select-Object Run, Windows, Frames, AvgFps, AvgMs, PrepMs, ApproxOnePctLow, MeanWindowP50Ms, MeanWindowP95Ms, MeanWindowP99Ms, WorstWindowP99Ms, GfxMs, CmpMs, FgMs, BetweenListsMs, Draws, HoldEndSec |
+$results | Select-Object Run, Windows, Frames, MissingFrameCountWindows, AvgFps, AvgMs, PrepMs, ApproxOnePctLow, MeanWindowP50Ms, MeanWindowP95Ms, MeanWindowP99Ms, WorstWindowP99Ms, GfxMs, CmpMs, FgMs, BetweenListsMs, Draws, HoldEndSec |
   Export-Csv -LiteralPath $csvPath -NoTypeInformation -Encoding UTF8
 
 $mdLines = @(
