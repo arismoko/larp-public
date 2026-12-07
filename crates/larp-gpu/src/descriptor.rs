@@ -558,25 +558,36 @@ const SHAPES: usize = 1 << (62 - PLACED_ADDRESS_BITS);
 type Shape = (bool, [u32; 14], [u32; 14]);
 
 const SHAPE_WORDS: usize = 29;
-const COMPACT_SHAPE_WORDS: usize = 22;
+const RAW_SHAPE_WORD_COUNT: usize = 11;
+const COMPACT_SHAPE_WORDS: usize = SHAPE_WORDS - RAW_SHAPE_WORD_COUNT;
 const SHAPE_DICTIONARY_VALUES: usize = 1 << u8::BITS;
 
-/// Words whose observed cardinality is too high for a byte dictionary:
-/// resource words 2, 5 and 14; view words 3, 4, 6 and 9. The other 22 words
-/// are interned without narrowing their original u32 values. If a dictionary
-/// ever exceeds 256 values, that shape falls back to the bounded view table.
-const RAW_SHAPE_WORDS: [usize; 7] = [1, 4, 13, 17, 18, 20, 23];
+/// Words whose cardinality can exceed a 256-entry byte dictionary (`words[0]` is
+/// `unordered`, `words[1..15]` is `ResourceDesc`, `words[15..29]` is view words):
+/// - `words[5]` (`resource[4]`): `ResourceDesc::width` (low `u32`)
+/// - `words[7]` (`resource[6]`): `ResourceDesc::height`
+/// - `words[8]` (`resource[7]`): `ResourceDesc::{depth_or_array_size, mip_levels}`
+/// - `words[17..=24]` (`view[2..=9]`): SRV/UAV payload words (`FirstElement`,
+///   `NumElements`, `StructureByteStride`, `CounterOffsetInBytes`,
+///   `ResourceMinLODClamp`, etc.)
+///
+/// The other 18 words are bounded enum/flag/format/padding fields interned into
+/// 256-entry per-word dictionaries without narrowing their original `u32` values.
+#[cfg(test)]
+const RAW_SHAPE_WORDS: [usize; RAW_SHAPE_WORD_COUNT] = [5, 7, 8, 17, 18, 19, 20, 21, 22, 23, 24];
 
-fn raw_shape_word(word: usize) -> bool {
-    matches!(word, 1 | 4 | 13 | 17 | 18 | 20 | 23)
+#[inline]
+const fn raw_shape_word(word: usize) -> bool {
+    matches!(word, 5 | 7 | 8 | 17 | 18 | 19 | 20 | 21 | 22 | 23 | 24)
 }
 
-/// A compact, lossless shape. The seven high-cardinality words stay u32;
-/// the other words use indices into immutable per-word dictionaries.
+/// A compact, lossless shape. High-cardinality resource and view words stay
+/// raw `u32`s; the remaining 18 bounded words use indices into immutable
+/// per-word dictionaries.
 #[derive(Clone, Copy)]
 struct StoredShape {
     fingerprint: u32,
-    raw: [u32; 7],
+    raw: [u32; RAW_SHAPE_WORD_COUNT],
     compact: [u8; COMPACT_SHAPE_WORDS],
 }
 
@@ -609,7 +620,7 @@ fn shape_from_words(words: [u32; SHAPE_WORDS]) -> Shape {
 }
 
 impl StoredShape {
-    /// Interns the 22 compact words. None means a dictionary is full and
+    /// Interns the 18 compact words. None means a dictionary is full and
     /// the caller must use the existing full-view fallback.
     fn encode(
         shape: &Shape,
@@ -617,7 +628,7 @@ impl StoredShape {
         mut intern: impl FnMut(usize, u32) -> Option<u8>,
     ) -> Option<Self> {
         let words = shape_words(shape);
-        let mut raw = [0; 7];
+        let mut raw = [0; RAW_SHAPE_WORD_COUNT];
         let mut compact = [0; COMPACT_SHAPE_WORDS];
         let (mut raw_at, mut compact_at) = (0, 0);
         for (word_at, value) in words.into_iter().enumerate() {
@@ -667,13 +678,17 @@ impl StoredShape {
         }
         if self.raw
             != [
-                shape.1[0],
-                shape.1[3],
-                shape.1[12],
+                shape.1[4],
+                shape.1[6],
+                shape.1[7],
                 shape.2[2],
                 shape.2[3],
+                shape.2[4],
                 shape.2[5],
+                shape.2[6],
+                shape.2[7],
                 shape.2[8],
+                shape.2[9],
             ]
         {
             return false;
@@ -688,27 +703,23 @@ impl StoredShape {
         }
 
         compact_matches!(0, u32::from(shape.0))
-            && compact_matches!(1, shape.1[1])
-            && compact_matches!(2, shape.1[2])
-            && compact_matches!(3, shape.1[4])
-            && compact_matches!(4, shape.1[5])
-            && compact_matches!(5, shape.1[6])
-            && compact_matches!(6, shape.1[7])
-            && compact_matches!(7, shape.1[8])
-            && compact_matches!(8, shape.1[9])
-            && compact_matches!(9, shape.1[10])
-            && compact_matches!(10, shape.1[11])
+            && compact_matches!(1, shape.1[0])
+            && compact_matches!(2, shape.1[1])
+            && compact_matches!(3, shape.1[2])
+            && compact_matches!(4, shape.1[3])
+            && compact_matches!(5, shape.1[5])
+            && compact_matches!(6, shape.1[8])
+            && compact_matches!(7, shape.1[9])
+            && compact_matches!(8, shape.1[10])
+            && compact_matches!(9, shape.1[11])
+            && compact_matches!(10, shape.1[12])
             && compact_matches!(11, shape.1[13])
             && compact_matches!(12, shape.2[0])
             && compact_matches!(13, shape.2[1])
-            && compact_matches!(14, shape.2[4])
-            && compact_matches!(15, shape.2[6])
-            && compact_matches!(16, shape.2[7])
-            && compact_matches!(17, shape.2[9])
-            && compact_matches!(18, shape.2[10])
-            && compact_matches!(19, shape.2[11])
-            && compact_matches!(20, shape.2[12])
-            && compact_matches!(21, shape.2[13])
+            && compact_matches!(14, shape.2[10])
+            && compact_matches!(15, shape.2[11])
+            && compact_matches!(16, shape.2[12])
+            && compact_matches!(17, shape.2[13])
     }
 
     fn to_shape_with(&self, mut decode: impl FnMut(usize, u8) -> u32) -> Shape {
@@ -2178,7 +2189,7 @@ mod tests {
 
     #[test]
     fn compact_shapes_round_trip_without_narrowing_values() {
-        assert_eq!(super::RAW_SHAPE_WORDS, [1, 4, 13, 17, 18, 20, 23]);
+        assert_eq!(super::RAW_SHAPE_WORDS, [5, 7, 8, 17, 18, 19, 20, 21, 22, 23, 24]);
         let mut maps = std::array::from_fn(|_| std::collections::HashMap::new());
         let mut values: [Vec<u32>; super::COMPACT_SHAPE_WORDS] =
             std::array::from_fn(|_| Vec::new());
@@ -2198,7 +2209,7 @@ mod tests {
             );
         }
 
-        assert_eq!(std::mem::size_of::<StoredShape>(), 56);
+        assert_eq!(std::mem::size_of::<StoredShape>(), 68);
         let old_slot = std::mem::size_of::<std::sync::OnceLock<Shape>>();
         let new_slot = std::mem::size_of::<std::sync::OnceLock<StoredShape>>();
         let saved = old_slot - new_slot;
@@ -2225,7 +2236,7 @@ mod tests {
         }));
 
         let mut changed_raw = shape;
-        changed_raw.1[0] ^= 1;
+        changed_raw.1[4] ^= 1;
         assert!(!stored.matches_with(&changed_raw, hash, |word, code| {
             values[word][usize::from(code)]
         }));
@@ -2279,5 +2290,48 @@ mod tests {
             encode_test_shape(&overflow, hash, &mut maps, &mut values).is_none(),
             "a 257th distinct value must fall back, never truncate"
         );
+    }
+
+    #[test]
+    fn high_cardinality_resource_and_view_fields_do_not_overflow_dictionaries() {
+        let mut maps = std::array::from_fn(|_| std::collections::HashMap::new());
+        let mut values: [Vec<u32>; super::COMPACT_SHAPE_WORDS] =
+            std::array::from_fn(|_| Vec::new());
+        let base = synthetic_shape(0);
+
+        // 320 distinct values (> 256 byte dictionary limit) for ResourceDesc::width
+        // (resource[4]), height (resource[6]), depth/mips (resource[7]), SRV
+        // FirstElement (view[4]), SRV NumElements (view[6]), UAV FirstElement
+        // (view[2]), and StructureByteStride/ResourceMinLODClamp (view[7]).
+        for v in 0..320u32 {
+            let mut shape = base;
+            shape.1[4] = 4096 + v * 256;
+            shape.1[6] = 64 + v;
+            shape.1[7] = (1 << 16) | (1 + v);
+            shape.2[2] = 0x1000 + v;
+            shape.2[4] = 0x2000 + v;
+            shape.2[6] = 0x3000 + v;
+            shape.2[7] = 16 + v * 4;
+            let hash = super::shape_hash(&shape);
+
+            let stored = encode_test_shape(&shape, hash, &mut maps, &mut values)
+                .expect("high-cardinality resource/view words must be stored raw without dictionary overflow");
+            assert!(stored.matches_with(&shape, hash, |word, code| {
+                values[word][usize::from(code)]
+            }));
+            assert_eq!(
+                stored.to_shape_with(|word, code| values[word][usize::from(code)]),
+                shape
+            );
+
+            let index = super::VIEWS
+                .lock()
+                .unwrap()
+                .shape(shape, hash)
+                .expect("VIEWS::shape must not overflow dictionaries on high-cardinality fields");
+            let published = super::shape_at(index as usize).unwrap();
+            assert!(published.matches(&shape, hash));
+            assert_eq!(published.to_shape(), shape);
+        }
     }
 }
