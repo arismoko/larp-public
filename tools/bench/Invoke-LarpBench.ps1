@@ -329,24 +329,36 @@ function Parse-LogSlice([string[]]$SliceLines, [int]$RunIdx, [double]$HoldEndSec
   $totalCzFrames = 0
   $benchSpeeds = @()
   $benchMaxDist = $null
+  $windowAccepted = ($MinDraws -le 0)
 
   foreach ($line in $SliceLines) {
     if ($line -match '(?<fps>\d+\.\d+) fps, (?<ms>\d+\.\d+) ms/frame \((?<prep>\d+\.\d+) ms preparing: copies (?<copy_ms>\d+\.\d+) ms (?<copy_mb>\d+\.\d+) MB; (?<gpu_wait>\d+\.\d+) ms on the GPU; (?<back_ms>\d+\.\d+) ms copying back (?<back_mb>\d+\.\d+) MB\), (?<draws>\d+) draws/frame') {
-      $fpsSamples += [pscustomobject]@{
-        Fps     = [double]$Matches['fps']
-        Ms      = [double]$Matches['ms']
-        PrepMs  = [double]$Matches['prep']
-        GpuWait = [double]$Matches['gpu_wait']
-        Draws   = [int]$Matches['draws']
+      $draws = [int]$Matches['draws']
+      $windowAccepted = ($draws -ge $MinDraws)
+      if ($windowAccepted) {
+        $fpsSamples += [pscustomobject]@{
+          Fps     = [double]$Matches['fps']
+          Ms      = [double]$Matches['ms']
+          PrepMs  = [double]$Matches['prep']
+          GpuWait = [double]$Matches['gpu_wait']
+          Draws   = $draws
+          Frames  = 0
+        }
       }
     } elseif ($line -match 'times between presents over (?<frames>\d+) frames: shortest (?<min>\d+\.\d+) ms, median (?<p50>\d+\.\d+), 95th percentile (?<p95>\d+\.\d+), 99th (?<p99>\d+\.\d+), longest (?<max>\d+\.\d+)') {
+      if (-not $windowAccepted) { continue }
+      $fr = [int]$Matches['frames']
       $intervalSamples += [pscustomobject]@{
-        Frames = [int]$Matches['frames']
+        Frames = $fr
         P50    = [double]$Matches['p50']
         P95    = [double]$Matches['p95']
         P99    = [double]$Matches['p99']
       }
+      if ($fpsSamples.Count -gt 0 -and $fpsSamples[$fpsSamples.Count - 1].Frames -eq 0) {
+        $fpsSamples[$fpsSamples.Count - 1].Frames = $fr
+      }
     } elseif ($line -match "the card's time by what ran \(LARP_CARD_TIMES\), per frame over (?<frames>\d+) frames: graphics queue (?<gfx>\d+\.\d+) ms in \d+ kinds, compute queue (?<cmp>\d+\.\d+) ms") {
+      if (-not $windowAccepted) { continue }
       $cf = [int]$Matches['frames']
       $czSamples += [pscustomobject]@{
         Frames = $cf
@@ -354,6 +366,9 @@ function Parse-LogSlice([string[]]$SliceLines, [int]$RunIdx, [double]$HoldEndSec
         CmpMs  = [double]$Matches['cmp']
       }
       $totalCzFrames += $cf
+      if ($fpsSamples.Count -gt 0 -and $fpsSamples[$fpsSamples.Count - 1].Frames -eq 0) {
+        $fpsSamples[$fpsSamples.Count - 1].Frames = $cf
+      }
       $marker = 'the heaviest as ms a frame (stretches a frame, the longest stretch in ms): '
       $idx = $line.IndexOf($marker)
       if ($idx -ge 0) {
@@ -382,10 +397,19 @@ function Parse-LogSlice([string[]]$SliceLines, [int]$RunIdx, [double]$HoldEndSec
     throw "No FPS lines captured in measurement window ($($SliceLines.Count) lines)"
   }
 
-  $avgFps   = ($fpsSamples | Measure-Object -Property Fps -Average).Average
-  $avgMs    = ($fpsSamples | Measure-Object -Property Ms -Average).Average
-  $avgPrep  = ($fpsSamples | Measure-Object -Property PrepMs -Average).Average
-  $avgDraws = ($fpsSamples | Measure-Object -Property Draws -Average).Average
+  $allWeighted = (@($fpsSamples | Where-Object { $_.Frames -le 0 }).Count -eq 0)
+  if ($allWeighted) {
+    $totalW   = ($fpsSamples | Measure-Object -Property Frames -Sum).Sum
+    $avgMs    = (($fpsSamples | ForEach-Object { $_.Ms * $_.Frames } | Measure-Object -Sum).Sum) / $totalW
+    $avgFps   = if ($avgMs -gt 0.0) { 1000.0 / $avgMs } else { 0.0 }
+    $avgPrep  = (($fpsSamples | ForEach-Object { $_.PrepMs * $_.Frames } | Measure-Object -Sum).Sum) / $totalW
+    $avgDraws = (($fpsSamples | ForEach-Object { $_.Draws * $_.Frames } | Measure-Object -Sum).Sum) / $totalW
+  } else {
+    $avgFps   = ($fpsSamples | Measure-Object -Property Fps -Average).Average
+    $avgMs    = ($fpsSamples | Measure-Object -Property Ms -Average).Average
+    $avgPrep  = ($fpsSamples | Measure-Object -Property PrepMs -Average).Average
+    $avgDraws = ($fpsSamples | Measure-Object -Property Draws -Average).Average
+  }
   $totalFrames = ($intervalSamples | Measure-Object -Property Frames -Sum).Sum
 
   $p50Ms = $null; $p95Ms = $null; $p99Ms = $null; $worstP99 = $null; $onePctLow = $null

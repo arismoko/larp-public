@@ -109,13 +109,15 @@ def parse_lines(
     min_draws: int = 0,
     top_n: int = 10,
 ) -> RunMetrics:
-    fps_samples: List[Tuple[float, float, float, float, int]] = []
+    # Each accepted telemetry window: [fps, ms, prep, gpu_wait, draws, frames_or_0]
+    fps_samples: List[List[float]] = []
     interval_samples: List[Tuple[int, float, float, float]] = []
     cz_samples: List[Tuple[int, float, float]] = []
     pass_weighted: dict[str, float] = {}
     total_cz_frames = 0
     bench_speeds: List[float] = []
     bench_max_dist: Optional[float] = None
+    window_accepted = min_draws <= 0
 
     for raw_line in lines:
         line = strip_ansi(raw_line).strip()
@@ -125,35 +127,46 @@ def parse_lines(
         m = FPS_RE.search(line)
         if m:
             draws = int(m.group("draws"))
-            if draws >= min_draws:
+            window_accepted = draws >= min_draws
+            if window_accepted:
                 fps_samples.append(
-                    (
+                    [
                         float(m.group("fps")),
                         float(m.group("ms")),
                         float(m.group("prep")),
                         float(m.group("gpu_wait")),
-                        draws,
-                    )
+                        float(draws),
+                        0.0,
+                    ]
                 )
             continue
 
         m = INTERVAL_RE.search(line)
         if m:
+            if not window_accepted:
+                continue
+            frames = int(m.group("frames"))
             interval_samples.append(
                 (
-                    int(m.group("frames")),
+                    frames,
                     float(m.group("p50")),
                     float(m.group("p95")),
                     float(m.group("p99")),
                 )
             )
+            if fps_samples and fps_samples[-1][5] == 0.0:
+                fps_samples[-1][5] = float(frames)
             continue
 
         m = CARDZONES_RE.search(line)
         if m:
+            if not window_accepted:
+                continue
             cf = int(m.group("frames"))
             cz_samples.append((cf, float(m.group("gfx")), float(m.group("cmp"))))
             total_cz_frames += cf
+            if fps_samples and fps_samples[-1][5] == 0.0:
+                fps_samples[-1][5] = float(cf)
             idx = line.find(CARDZONES_MARKER)
             if idx >= 0:
                 rest = line[idx + len(CARDZONES_MARKER) :]
@@ -182,11 +195,19 @@ def parse_lines(
         raise ValueError(f"No FPS lines found for '{label}' (min_draws={min_draws})")
 
     n = len(fps_samples)
-    avg_fps = sum(s[0] for s in fps_samples) / n
-    avg_ms = sum(s[1] for s in fps_samples) / n
-    prep_ms = sum(s[2] for s in fps_samples) / n
-    gpu_wait_ms = sum(s[3] for s in fps_samples) / n
-    avg_draws = sum(s[4] for s in fps_samples) / n
+    if all(s[5] > 0.0 for s in fps_samples):
+        total_w = sum(s[5] for s in fps_samples)
+        avg_ms = sum(s[1] * s[5] for s in fps_samples) / total_w
+        avg_fps = (1000.0 / avg_ms) if avg_ms > 0.0 else 0.0
+        prep_ms = sum(s[2] * s[5] for s in fps_samples) / total_w
+        gpu_wait_ms = sum(s[3] * s[5] for s in fps_samples) / total_w
+        avg_draws = sum(s[4] * s[5] for s in fps_samples) / total_w
+    else:
+        avg_ms = sum(s[1] for s in fps_samples) / n
+        avg_fps = sum(s[0] for s in fps_samples) / n
+        prep_ms = sum(s[2] for s in fps_samples) / n
+        gpu_wait_ms = sum(s[3] for s in fps_samples) / n
+        avg_draws = sum(s[4] for s in fps_samples) / n
 
     total_frames = sum(s[0] for s in interval_samples)
     p50_ms = p95_ms = p99_ms = worst_p99_ms = one_pct_low_fps = None

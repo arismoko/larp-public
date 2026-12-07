@@ -33,7 +33,9 @@ class ParseBenchTests(unittest.TestCase):
         self.assertEqual(m.label, "base")
         self.assertEqual(m.windows, 2)
         self.assertEqual(m.frames, 500)
-        self.assertAlmostEqual(m.avg_fps, 51.0, places=2)
+        # 250 frames @ 20.00 ms + 250 frames @ 19.23 ms => 19.615 ms/frame => 50.98 fps
+        self.assertAlmostEqual(m.avg_ms, 19.61, places=2)
+        self.assertAlmostEqual(m.avg_fps, 50.98, places=2)
         self.assertAlmostEqual(m.p99_ms, 24.0, places=2)
         self.assertAlmostEqual(m.worst_p99_ms, 25.0, places=2)
         self.assertAlmostEqual(m.one_pct_low_fps, 1000.0 / 24.0, places=2)
@@ -46,6 +48,41 @@ class ParseBenchTests(unittest.TestCase):
         self.assertAlmostEqual(m.top_passes[0].ms, 3.0, places=3)
         self.assertAlmostEqual(m.bench_speed_avg_kmh, 163.0, places=1)
         self.assertAlmostEqual(m.bench_total_dist_m, 900.0, places=1)
+
+    def test_low_draw_menu_window_excludes_interval_and_cardzones(self) -> None:
+        log = """\
+INFO larp_gpu::host: 120.00 fps, 8.33 ms/frame (0.50 ms preparing: copies 0.05 ms 0.10 MB; 0.10 ms on the GPU; 0.02 ms copying back 0.01 MB), 11 draws/frame
+INFO larp_gpu::host: times between presents over 600 frames: shortest 8.00 ms, median 8.30, 95th percentile 9.00, 99th 10.00, longest 11.00
+INFO larp_gpu::cardzones: the card's time by what ran (LARP_CARD_TIMES), per frame over 600 frames: graphics queue 1.20 ms in 2 kinds, compute queue 0.00 ms; the heaviest as ms a frame (stretches a frame, the longest stretch in ms): menu_pass 0.900 (1.0, 0.900); layer: FSR FG 0.200 (1.0, 0.200); between lists 0.100 (1.0, 0.100); the draws of all pipelines: 11
+INFO larp_gpu::host: 50.00 fps, 20.00 ms/frame (2.00 ms preparing: copies 0.30 ms 10.00 MB; 1.00 ms on the GPU; 0.10 ms copying back 0.30 MB), 2500 draws/frame
+INFO larp_gpu::host: times between presents over 250 frames: shortest 18.00 ms, median 20.00, 95th percentile 22.00, 99th 25.00, longest 28.00
+INFO larp_gpu::cardzones: the card's time by what ran (LARP_CARD_TIMES), per frame over 250 frames: graphics queue 16.00 ms in 10 kinds, compute queue 1.50 ms; the heaviest as ms a frame (stretches a frame, the longest stretch in ms): world_pass 4.000 (1.0, 4.000); layer: FSR FG 2.000 (1.0, 2.000); between lists 1.200 (8.0, 0.200); the draws of all pipelines: 2500
+"""
+        m = parse_bench.parse_lines(log.splitlines(), label="world", min_draws=400)
+        self.assertEqual(m.windows, 1)
+        self.assertEqual(m.frames, 250)
+        self.assertAlmostEqual(m.avg_fps, 50.0, places=2)
+        self.assertAlmostEqual(m.p95_ms, 22.0, places=2)
+        self.assertAlmostEqual(m.p99_ms, 25.0, places=2)
+        self.assertAlmostEqual(m.one_pct_low_fps, 40.0, places=2)
+        self.assertAlmostEqual(m.gfx_ms, 16.0, places=2)
+        self.assertAlmostEqual(m.cmp_ms, 1.5, places=2)
+        self.assertAlmostEqual(m.fg_ms, 2.0, places=2)
+        self.assertEqual([p.name for p in m.top_passes], ["world_pass", "layer: FSR FG"])
+
+    def test_unequal_windows_use_frame_weighted_average(self) -> None:
+        log = """\
+INFO larp_gpu::host: 50.00 fps, 20.00 ms/frame (2.00 ms preparing: copies 0.30 ms 10.00 MB; 1.00 ms on the GPU; 0.10 ms copying back 0.30 MB), 2500 draws/frame
+INFO larp_gpu::host: times between presents over 250 frames: shortest 19.00 ms, median 20.00, 95th percentile 21.00, 99th 22.00, longest 23.00
+INFO larp_gpu::host: 100.00 fps, 10.00 ms/frame (1.00 ms preparing: copies 0.15 ms 5.00 MB; 0.50 ms on the GPU; 0.05 ms copying back 0.15 MB), 2500 draws/frame
+INFO larp_gpu::host: times between presents over 100 frames: shortest 9.50 ms, median 10.00, 95th percentile 10.50, 99th 11.00, longest 11.50
+"""
+        m = parse_bench.parse_lines(log.splitlines(), label="unequal", min_draws=400)
+        # 250 * 20 ms + 100 * 10 ms = 6000 ms across 350 frames => 17.14 ms/frame, 58.33 fps (not 75.00 fps)
+        self.assertEqual(m.frames, 350)
+        self.assertAlmostEqual(m.avg_ms, 17.14, places=2)
+        self.assertAlmostEqual(m.avg_fps, 58.33, places=2)
+        self.assertNotAlmostEqual(m.avg_fps, 75.0, places=1)
 
     def test_proxy_fg_cost_when_unmarked(self) -> None:
         m = parse_bench.parse_lines(SAMPLE_LOG_B.splitlines(), label="cand", min_draws=400)
@@ -80,8 +117,8 @@ class ParseBenchTests(unittest.TestCase):
             md = parse_bench.render_markdown(
                 [parse_bench.parse_file(p1, min_draws=400), parse_bench.parse_file(p2, min_draws=400)]
             )
-            self.assertIn("| base | 51.00 | base |", md)
-            self.assertIn("| cand | 61.20 | +20.00% |", md)
+            self.assertIn("| base | 50.98 | base |", md)
+            self.assertIn("| cand | 61.20 | +20.05% |", md)
 
     def test_raises_when_no_fps_lines_match(self) -> None:
         with self.assertRaises(ValueError):
