@@ -2958,10 +2958,24 @@ mod tests {
             }
             put_at(&mut frame, &mut bw, c0_end >> (32 - c0_end_len), c0_end_len as u32);
         }
-        let total_bits = bw + 8;
-        set_bits(&mut frame, 0, LENGTH_BITS, total_bits as u32);
-        frame.truncate(total_bits.div_ceil(8));
-        (frame, total_bits)
+        // A standalone frame ends with one pad bit and a clear continuation bit.
+        put_at(&mut frame, &mut bw, 0, 2);
+        set_bits(&mut frame, 0, LENGTH_BITS, bw as u32);
+        frame.truncate(bw.div_ceil(8));
+        (frame, bw)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn synthetic_benchmark_frames_end_with_two_trailer_bits() {
+        for channels in [1, 2] {
+            let (frame, bits) = synthetic_valid_frame(channels);
+            let mut reader = Bits { data: &frame, pos: 0, end: bits };
+            assert_eq!(reader.read(LENGTH_BITS) as usize, bits);
+            Decoder::new(channels, 48_000).frame(&mut reader, bits).unwrap();
+            assert_eq!(reader.consumed() + 2, bits);
+            assert_eq!(reader.read(2), 0);
+        }
     }
 
     #[test]
@@ -2971,7 +2985,7 @@ mod tests {
             let mut seed = 0x9e37_79b9_7f4a_7c15u64;
             let mut next_f32 = || {
                 seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                (((seed >> 33) as i32) as f32) / (i32::MAX as f32) * 1.25
+                (((seed >> 32) as i32) as f32) / (i32::MAX as f32) * 1.25
             };
 
             for n in [16usize, 22, 128, 256, 512] {
@@ -3058,7 +3072,7 @@ mod tests {
             let mut seed = 0x9e37_79b9_7f4a_7c15u64;
             let mut next_f32 = || {
                 seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                (((seed >> 33) as i32) as f32) / (i32::MAX as f32) * 0.9
+                (((seed >> 32) as i32) as f32) / (i32::MAX as f32) * 0.9
             };
             let src_l: Vec<f32> = (0..FRAME_SAMPLES).map(|_| next_f32()).collect();
             let src_r: Vec<f32> = (0..FRAME_SAMPLES).map(|_| next_f32()).collect();
@@ -3127,7 +3141,7 @@ mod tests {
                     for _ in 0..ITERS {
                         out.clear();
                         let res = dec.decode(std::hint::black_box(frame), bits, out);
-                        debug_assert!(res.is_ok());
+                        assert!(res.is_ok());
                         std::hint::black_box(out[0]);
                     }
                     let us = t0.elapsed().as_secs_f64() * 1e6 / ITERS as f64;
